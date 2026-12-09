@@ -9,6 +9,9 @@
 # The plugin completes the message as soon as it queues the event, before any rule runs:
 # a failed job is not retried by Service Bus and never reaches the dead-letter queue.
 #
+# Two payload shapes arrive on this queue: the Grafana alerting webhook (status, commonLabels, alerts) and
+# the IRM outgoing webhook (event.type, alert_group). Each has its own rules below.
+#
 # Variables, supplied by the activation:
 #   sb_conn_str    from the whlab-sb-listen credential (eda-listen SAS connection string)
 #   sb_queue_name  from the activation extra vars (grafana-alerts)
@@ -35,6 +38,29 @@
 
     - name: Resolved notification is logged only
       condition: event.body.status == "resolved"
+      action:
+        print_event:
+          pretty: true
+
+    # IRM outgoing webhook (whlab-irm-a, path A, or whole-payload forwarding) lands on the same queue.
+    # Its body is the IRM event object: event.type "alert group created" plus alert_group.* (see
+    # terraform/grafana/payloads/irm-outgoing-webhook-alert-group-created.json). Same extra_vars shape as
+    # eventstream_irm.yml; only whlab_source differs. remediate.yml reads event.body.alert_group itself.
+    - name: New IRM alert group asks for the demo service restart
+      condition: >-
+        event.body.alert_group.id is defined
+        and event.body.event.type == "alert group created"
+        and event.body.alert_group.state != "resolved"
+      action:
+        run_job_template:
+          name: whlab-remediate
+          organization: whlab
+          job_args:
+            extra_vars:
+              whlab_source: servicebus-irm
+
+    - name: Resolved IRM alert group is logged only
+      condition: event.body.alert_group.state == "resolved"
       action:
         print_event:
           pretty: true
