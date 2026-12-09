@@ -33,7 +33,8 @@ aap_api_timeout: 120
 aap_admin_user: admin
 
 # URL the EDA activation containers use to reach the gateway on the same VM.
-eda_aap_internal_url: "https://{{ aap_fqdn }}"
+# AAP 2.5 and later: the controller API sits behind the gateway at /api/controller/
+eda_aap_internal_url: "https://{{ aap_fqdn }}/api/controller/"
 eda_aap_verify_ssl: false
 
 # ---- Controller objects ----------------------------------------------------------------

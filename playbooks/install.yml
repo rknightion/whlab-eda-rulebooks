@@ -62,6 +62,22 @@
           no_log: true
           when: rhsm_activation_key | length > 0 and rhsm_org_id | length > 0
 
+        # The Azure RHEL LVM image ships a 62 GB partition and a 1 GB /home whatever the disk
+        # size. Rootless podman keeps images under /home, so the installer runs out of space
+        # (lab finding, 9 Dec 2026). Grow the partition and the volumes first.
+        - name: Grow the OS disk partition and LVM volumes for container storage
+          ansible.builtin.shell: |
+            set -euo pipefail
+            dnf -y -q install cloud-utils-growpart
+            growpart /dev/sda 4 || true
+            pvresize /dev/sda4
+            [ "$(lvs --noheadings -o lv_size --units g rootvg/homelv | tr -dc '0-9.' | cut -d. -f1)" -ge 80 ] || lvextend -r -L 81G rootvg/homelv
+            [ "$(lvs --noheadings -o lv_size --units g rootvg/varlv | tr -dc '0-9.' | cut -d. -f1)" -ge 20 ] || lvextend -r -L 20G rootvg/varlv
+          args:
+            executable: /bin/bash
+          become: true
+          changed_when: false
+
         - name: Install the packages the installer needs
           ansible.builtin.dnf:
             name:
@@ -106,7 +122,7 @@
 
         - name: Render the growth-topology inventory
           ansible.builtin.template:
-            src: inventory-growth.j2
+            src: "{{ playbook_dir }}/../templates/inventory-growth.j2"
             dest: "{{ aap_installer_dir }}/inventory-whlab"
             mode: "0600"
           no_log: true
