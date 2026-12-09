@@ -105,9 +105,10 @@ after queuing the event, before any rule runs.
   re-checks the unit instead of trusting either marker. Markers older than `whlab_marker_retention_hours` (24) are deleted.
   Before restarting, the playbook reads the unit: if it is active and was started after the alert's `startsAt`, the restart is
   skipped and the log line says `action=skip-recovered`. This also covers a buffered Service Bus message that outlived its
-  incident. Dry runs write to `<state dir>/dry-run/`. `-e whlab_force=true` overrides the done marker. One restart per job even
+  incident. An alert whose episode is already done (or has a pending marker under `whlab_pending_grace_seconds` old, so another job
+  is on it) restarts nothing and logs `action=skip-duplicate`, so every authorised alert gets one log line. Dry runs write to `<state dir>/dry-run/`. `-e whlab_force=true` overrides the done marker. One restart per job even
   when a notification groups several alerts. Log lines are written with `lineinfile` keyed on fingerprint and `received`, so a
-  forced re-run replaces its line and a later episode adds one. The log line format is unchanged.
+  forced re-run replaces its line and a later episode adds one. The log line format is unchanged; `action` is one of `restart`, `skip-recovered`, `skip-duplicate` (`dry-run` on a replay).
 - **IRM alert group fingerprint is `irm-<alert_group.id>`.** IRM has no Grafana fingerprint.
 - **Service user `whlab-svc` has the JobTemplate Execute role on `whlab-remediate`, and nothing else** (that role includes
   view). It is not an organisation admin, and `configure.yml` removes the Organization Admin assignment earlier runs gave it.
@@ -155,7 +156,7 @@ after queuing the event, before any rule runs.
 | `yamllint .` | pass |
 | Rulebook negative test (typo `ruless:`) | ansible-lint rejects it, so the rulebook check is live |
 | `ansible-rulebook` 1.x on JDK 17 with the real rulebooks, source swapped for `eda.builtin.generic`, `run_job_template` swapped for `print_event` | Service Bus: 3 events in, firing and resolved matched, non-JSON suppressed. Alerting stream: firing and resolved matched, foreign payload suppressed. IRM: new and resolved matched, Grafana payload suppressed |
-| `just test`: every sample event through `remediate.yml` (dry run, temp dirs), then assertions | Three log lines: the firing alert (two episodes with the same fingerprint, one line each) and the IRM alert group. The same episode via Service Bus is skipped as a duplicate. Resolved is ignored. All six `tests/events/reject/` events (wrong integration, missing label, unknown target, unapproved action) start nothing. Dry-run state stays under `state/dry-run/`. The recipe fails on any deviation |
+| `just test`: every sample event through `remediate.yml` (dry run, temp dirs), then assertions | Three log lines: the firing alert (two episodes with the same fingerprint, one line each) and the IRM alert group. The same episode via Service Bus is logged as `skip-duplicate`. Resolved is ignored. All six `tests/events/reject/` events (wrong integration, missing label, unknown target, unapproved action) start nothing. Dry-run state stays under `state/dry-run/`. The recipe fails on any deviation |
 | Same replay against the previous `remediate.yml` (git 1d04bfa0) | It accepts four of the six reject events (unknown target, all three IRM ones), so the new check fails for the right reason |
 | `ansible-rulebook` 1.x on JDK 17 with the real, current rulebooks (source swapped for `eda.builtin.generic`, `run_job_template` swapped for `debug`), `--vars vars/remediation-policy.yml`, every sample event | Event stream: 2 launches (both episodes), resolved logged, 3 rejects ignored. IRM stream: 1 launch, 3 rejects ignored. Service Bus: 4 launches (3 alerting, 1 IRM), resolved logged, 6 rejects ignored. The previous rulebooks launched on 3 of 3 and 4 of 4 of the reject events they could see |
 | `remediate.yml` plan step with a faked unit state | Unit started after an alert's `startsAt` gives `skip-recovered`; started before gives `restart`; an unparsable start time gives `restart` |
