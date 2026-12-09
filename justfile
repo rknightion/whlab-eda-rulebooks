@@ -27,18 +27,25 @@ fmt-check:
 lint:
     uvx ansible-lint
 
-# Syntax-check every playbook, then replay every sample event through remediate.yml in dry-run mode
+# Syntax-check every playbook, replay every sample event through remediate.yml in dry-run mode, then check the outcome:
+# events under tests/events/reject/ (wrong integration, missing label, unknown target, unapproved action) must start nothing
 [group('check')]
 test:
     for p in install configure check-de verify remediate; do ansible-playbook --syntax-check -i inventory/hosts.example.yml playbooks/$p.yml; done
     tmp="$(mktemp -d)"; \
-    for f in tests/events/*.json; do \
-      echo "== $f"; \
-      ansible-playbook playbooks/remediate.yml -i whlab-target, -c local \
-        -e whlab_become=false -e whlab_dry_run=true \
-        -e "whlab_log_dir=$tmp/log" -e "whlab_state_dir=$tmp/state" -e "@$f"; \
-    done; \
-    cat "$tmp/log/remediations.log"; rm -rf "$tmp"
+    replay() { ansible-playbook playbooks/remediate.yml -i whlab-target, -c local \
+      -e whlab_become=false -e whlab_dry_run=true \
+      -e "whlab_log_dir=$tmp/log" -e "whlab_state_dir=$tmp/state" -e "@$1"; }; \
+    for f in tests/events/*.json tests/events/reject/*.json; do echo "== $f"; replay "$f"; done; \
+    echo "== replay of a delivered event, must be skipped as a duplicate"; \
+    replay tests/events/alerting-firing-servicebus.json | tee "$tmp/dup.out"; \
+    cat "$tmp/log/remediations.log"; \
+    grep -q "Already handled, skipping" "$tmp/dup.out" || { echo "FAIL: duplicate was not skipped"; exit 1; }; \
+    test "$(wc -l < "$tmp/log/remediations.log")" -eq 3 || { echo "FAIL: expected 3 log lines (2 episodes of one alert, 1 IRM alert group)"; exit 1; }; \
+    test "$(grep -c "fingerprint=c6eadffa33fcdf37 " "$tmp/log/remediations.log")" -eq 2 || { echo "FAIL: two firing episodes must each log once"; exit 1; }; \
+    ! grep -qi reject "$tmp/log/remediations.log" || { echo "FAIL: an unauthorised event started a remediation"; exit 1; }; \
+    test -d "$tmp/state/dry-run/handled" && ! test -e "$tmp/state/handled" || { echo "FAIL: dry-run state leaked into the real state dir"; exit 1; }; \
+    rm -rf "$tmp"
 
 # Everything that needs only the toolchain
 [group('check')]
@@ -56,12 +63,11 @@ tunnel-ssh:
       --target-resource-id "$(az vm show --resource-group {{ rg }} --name {{ vm }} --query id --output tsv)" \
       --resource-port 22 --port 2222
 
-# Bastion tunnel for the AAP API: 127.0.0.1:8443 -> VM:443 (leave running in its own terminal)
+# Local forward for the AAP API: 127.0.0.1:8443 -> VM:443 (needs just tunnel-ssh running; leave this running in its own terminal)
+# The native Bastion tunnel to port 443 stalls the TLS handshake, so this forwards over the SSH tunnel instead.
 [group('infra')]
 tunnel-https:
-    az network bastion tunnel --name {{ bastion }} --resource-group {{ rg }} \
-      --target-resource-id "$(az vm show --resource-group {{ rg }} --name {{ vm }} --query id --output tsv)" \
-      --resource-port 443 --port 8443
+    ssh -N -L 8443:localhost:443 -p 2222 -i "$WHLAB_SSH_KEY_FILE" azureuser@127.0.0.1
 
 # Install AAP 2.6 on the VM over the SSH tunnel
 [group('infra')]

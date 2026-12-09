@@ -1,0 +1,19 @@
+---
+# What may start a remediation job. One file, three readers:
+#   - configure.yml hands it to every rulebook activation as extra vars (the rulebooks read it as vars.*),
+#   - playbooks/remediate.yml loads it from the project and re-checks it before it touches the target,
+#   - the dry-run replay in the justfile uses it as it is.
+# It ships with the pinned project revision, so a change here goes through review like any other change.
+
+# The remediation label (labels.remediation on the Grafana alert) must be one of these.
+whlab_allowed_actions:
+  - restart_demo_service
+
+# The target (labels.target_host on the Grafana alert) must be one of these inventory hosts.
+whlab_allowed_targets:
+  - whlab-target
+
+# IRM only: the integration that may start a job (alert_group.integration_id). Lab value: the whlab-irm
+# integration on the robk stack. An alert group from any other integration is ignored.
+whlab_irm_integration_ids:
+  - CSEYEHCA3Q1QG

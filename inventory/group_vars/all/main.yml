@@ -35,6 +35,10 @@ aap_admin_user: admin
 # URL the EDA activation containers use to reach the gateway on the same VM.
 # AAP 2.5 and later: the controller API sits behind the gateway at /api/controller/
 eda_aap_internal_url: "https://{{ aap_fqdn }}/api/controller/"
+# The "Red Hat Ansible Automation Platform" EDA credential takes only a yes/no for verification, no CA. "true" checks the
+# gateway certificate against the trust store inside the decision environment image, which does not contain the installer
+# CA (artifacts/aap-ca.crt) unless you add it. Leave false until the image trusts that CA, see README.md, "TLS from the
+# activation to the controller".
 eda_aap_verify_ssl: false
 
 # ---- Controller objects ----------------------------------------------------------------
@@ -46,15 +50,17 @@ whlab_target_address: "{{ aap_private_ip }}"
 whlab_target_user: "{{ aap_install_user }}"
 whlab_ssh_key_file: "{{ lookup('ansible.builtin.env', 'WHLAB_SSH_KEY_FILE') }}"
 whlab_job_template: whlab-remediate
-whlab_remediation_label: restart_demo_service
+# What may start a job (approved labels, targets, IRM integration) is in vars/remediation-policy.yml.
 
 # ---- Git project (rulebooks and remediation playbook) ----------------------------------
 # AAP clones this on the VM, so the VM needs to reach it. The repository root must be the
 # contents of this ansible/ directory (rulebooks/ and playbooks/ at the top level).
 eda_project_url: "{{ lookup('ansible.builtin.env', 'WHLAB_PROJECT_URL') }}"
-eda_project_branch: main
 controller_project_url: "{{ eda_project_url }}"
-controller_project_branch: "{{ eda_project_branch }}"
+# Both projects are pinned to one reviewed revision of that repository: a tag or a commit, never a branch, and the
+# controller project does not update on launch. To ship a change, push it, tag it, set the tag here and run
+# configure.yml (tags controller and eda). The tag below must exist in the repository before configure.yml runs.
+whlab_project_revision: v1.0.0
 
 # ---- EDA objects -----------------------------------------------------------------------
 eda_project_name: whlab-rulebooks
@@ -63,8 +69,12 @@ eda_sb_queue_name: grafana-alerts
 
 # Supported decision environment first. check-de.yml proves whether it has azure-servicebus.
 # If it does not, build decision-environment/, push it, and set eda_de_image to that image.
+# The image is pinned: eda_de_pin is a version tag or a sha256 digest, never latest. Read the one the lab already
+# runs on the VM with: podman images --digests | grep de-supported
 eda_de_name: whlab-de
-eda_de_image: registry.redhat.io/ansible-automation-platform-26/de-supported-rhel9:latest
+eda_de_repository: registry.redhat.io/ansible-automation-platform-26/de-supported-rhel9
+eda_de_pin: "sha256:8474962785a592813b31cc2c770f2b7d6a1d52f7680d39a4bcbc4e1af53de31c"
+eda_de_image: "{{ eda_de_repository }}{{ '@' if eda_de_pin.startswith('sha256:') else ':' }}{{ eda_de_pin }}"
 eda_de_registry_credential: whlab-registry
 
 # Event stream UUIDs are fixed here on purpose: the URL path is then known before AAP is up

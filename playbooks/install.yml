@@ -122,7 +122,7 @@
 
         - name: Render the growth-topology inventory
           ansible.builtin.template:
-            src: "{{ playbook_dir }}/../templates/inventory-growth.j2"
+            src: "{{ playbook_dir | dirname }}/templates/inventory-growth.j2"
             dest: "{{ aap_installer_dir }}/inventory-whlab"
             mode: "0600"
           no_log: true
