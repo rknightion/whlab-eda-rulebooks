@@ -1,0 +1,5 @@
+# ansible.eda.azure_service_bus imports azure.servicebus.aio, which needs aiohttp for its async
+# transport. The ansible.eda collection requirements.txt lists both; they are pinned as floors here
+# so a custom image never ends up older than the collection expects.
+azure-servicebus>=7.14
+aiohttp

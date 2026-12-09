@@ -1,0 +1,130 @@
+---
+# Run by the controller job template whlab-remediate. EDA hands the matching event in as
+# ansible_eda.event, in one of three shapes:
+#   Service Bus      event.body            = the Grafana alerting webhook JSON
+#   Event stream     event.payload         = the Grafana alerting webhook JSON
+#   IRM stream       event.payload         = the IRM outgoing webhook JSON (alert_group.*)
+# It writes one line per alert to remediations.log and restarts whlab-demo.service once per
+# run. A fingerprint that was already handled is skipped unless whlab_force=true.
+- name: Remediate a Grafana alert by restarting the demo service
+  hosts: "{{ whlab_remediate_hosts | default('whlab-target') }}"
+  gather_facts: false
+  become: "{{ whlab_become | default(true) }}"
+  vars:
+    whlab_remediation_label: restart_demo_service
+    whlab_log_dir: /var/log/whlab
+    whlab_state_dir: /var/lib/whlab
+    whlab_service: whlab-demo.service
+    whlab_force: false
+    whlab_dry_run: false
+    whlab_source: unknown
+  tasks:
+    - name: Normalise the event into a list of alerts to handle
+      ansible.builtin.set_fact:
+        whlab_now: "{{ now(utc=true, fmt='%Y-%m-%dT%H:%M:%SZ') }}"
+        whlab_items: "{{ whlab_items_json | from_json }}"
+      vars:
+        whlab_event: "{{ ansible_eda.event | default({}) }}"
+        whlab_body: "{{ whlab_event.body if whlab_event.body is defined else (whlab_event.payload | default({})) }}"
+        whlab_received_at: "{{ whlab_event.meta.received_at | default(now(utc=true, fmt='%Y-%m-%dT%H:%M:%SZ'), true) }}"
+        whlab_items_json: |-
+          {%- set out = [] -%}
+          {%- if whlab_body.alert_group is defined -%}
+            {%- set g = whlab_body.alert_group -%}
+            {%- if g.state | default('new') != 'resolved' -%}
+              {%- set _ = out.append({
+                    'name': g.title | default('irm alert group') | replace('"', "'"),
+                    'fingerprint': 'irm-' ~ g.id,
+                    'path': 'irm',
+                    'received': whlab_received_at}) -%}
+            {%- endif -%}
+          {%- else -%}
+            {%- for a in whlab_body.alerts | default([]) -%}
+              {%- if a.status | default('firing') == 'firing' and a.labels.remediation | default('') == whlab_remediation_label -%}
+                {%- set _ = out.append({
+                      'name': a.labels.alertname | default('unknown') | replace('"', "'"),
+                      'fingerprint': a.fingerprint | default('none'),
+                      'path': a.labels.whlab_path | default('unknown'),
+                      'received': whlab_received_at}) -%}
+              {%- endif -%}
+            {%- endfor -%}
+          {%- endif -%}
+          {{ out | to_json }}
+
+    - name: Stop when the event holds nothing to remediate
+      ansible.builtin.meta: end_play
+      when: whlab_items | length == 0
+
+    - name: Make sure the demo unit exists and runs
+      ansible.builtin.include_tasks: tasks/demo_service.yml
+      when: not whlab_dry_run | bool
+
+    - name: Create the log and state directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - "{{ whlab_log_dir }}"
+        - "{{ whlab_state_dir }}/handled"
+
+    - name: Look for markers of fingerprints that were already handled
+      ansible.builtin.stat:
+        path: "{{ whlab_state_dir }}/handled/{{ item.fingerprint | regex_replace('[^A-Za-z0-9_.-]', '_') }}"
+      loop: "{{ whlab_items }}"
+      loop_control:
+        label: "{{ item.fingerprint }}"
+      register: whlab_seen
+
+    - name: Work out which alerts are new
+      ansible.builtin.set_fact:
+        whlab_new_items: >-
+          {{ whlab_items if (whlab_force | bool)
+             else (whlab_seen.results | rejectattr('stat.exists') | map(attribute='item') | list) }}
+
+    - name: Report alerts that were skipped as duplicates
+      ansible.builtin.debug:
+        msg: >-
+          Already handled, skipping:
+          {{ whlab_items | map(attribute='fingerprint') | difference(whlab_new_items | map(attribute='fingerprint')) | join(', ') }}
+      when: whlab_new_items | length < whlab_items | length
+
+    - name: Stop when every alert was already handled
+      ansible.builtin.meta: end_play
+      when: whlab_new_items | length == 0
+
+    - name: Restart the demo service once for this batch
+      ansible.builtin.systemd_service:
+        name: "{{ whlab_service }}"
+        state: restarted
+      when: not whlab_dry_run | bool
+
+    - name: Read when the service came back
+      ansible.builtin.command:
+        argv: [systemctl, show, "{{ whlab_service }}", --property=ActiveEnterTimestamp, --value]
+      register: whlab_active
+      changed_when: false
+      when: not whlab_dry_run | bool
+
+    - name: Append one line per alert to the remediation log
+      ansible.builtin.lineinfile:
+        path: "{{ whlab_log_dir }}/remediations.log"
+        regexp: "fingerprint={{ item.fingerprint | regex_escape }} "
+        line: >-
+          {{ whlab_now }} alert="{{ item.name }}" fingerprint={{ item.fingerprint }} path={{ item.path }}
+          source={{ whlab_source }} received={{ item.received }} action={{ 'dry-run' if whlab_dry_run | bool else 'restart' }}
+          service={{ whlab_service }} active_since="{{ (whlab_active.stdout | default('n/a')) | trim }}"
+        create: true
+        mode: "0644"
+      loop: "{{ whlab_new_items }}"
+      loop_control:
+        label: "{{ item.fingerprint }}"
+
+    - name: Mark each fingerprint as handled
+      ansible.builtin.copy:
+        dest: "{{ whlab_state_dir }}/handled/{{ item.fingerprint | regex_replace('[^A-Za-z0-9_.-]', '_') }}"
+        content: "{{ whlab_now }} {{ item.name }}\n"
+        mode: "0644"
+      loop: "{{ whlab_new_items }}"
+      loop_control:
+        label: "{{ item.fingerprint }}"

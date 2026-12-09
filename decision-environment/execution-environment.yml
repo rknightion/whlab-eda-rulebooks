@@ -1,0 +1,20 @@
+---
+# Only needed if check-de.yml shows the supported decision environment cannot import
+# azure.servicebus. It layers the one missing Python package on top of the supported image,
+# so everything else (ansible-rulebook, ansible.eda and its other sources) stays as shipped.
+#
+# Build and push (needs a podman login to registry.redhat.io first):
+#   ansible-builder build -f execution-environment.yml -t aap.whlab.internal/whlab-de:1.0 --container-runtime podman
+#   podman push aap.whlab.internal/whlab-de:1.0     # to the Automation Hub registry on the VM
+# Then set eda_de_image in inventory/group_vars/all/main.yml and re-run configure.yml --tags eda.
+version: 3
+
+images:
+  base_image:
+    name: registry.redhat.io/ansible-automation-platform-26/de-supported-rhel9:latest
+
+dependencies:
+  python: requirements.txt
+
+options:
+  package_manager_path: /usr/bin/microdnf

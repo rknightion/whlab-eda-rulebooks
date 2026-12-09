@@ -1,0 +1,33 @@
+---
+# Grafana IRM outgoing webhook ("alert group created") arrives at an EDA event stream that
+# authenticates the Authorization header against a shared token.
+#
+# The IRM webhook body must carry the alert group, either by turning on "Forward whole payload"
+# or with a data template that emits {"alert_group": {"id": ..., "title": ..., "state": ...}}.
+# The fields used here are the documented alert group template fields:
+# alert_group.id, alert_group.title, alert_group.state.
+- name: whlab Grafana IRM alert groups from the IRM event stream
+  hosts: all
+  sources:
+    - name: irm_stream
+      ansible.eda.webhook:
+        host: 0.0.0.0
+        port: 5001
+  rules:
+    - name: New IRM alert group asks for the demo service restart
+      condition: >-
+        event.payload.alert_group.id is defined
+        and event.payload.alert_group.state != "resolved"
+      action:
+        run_job_template:
+          name: whlab-remediate
+          organization: whlab
+          job_args:
+            extra_vars:
+              whlab_source: eventstream-irm
+
+    - name: Resolved alert group is logged only
+      condition: event.payload.alert_group.state == "resolved"
+      action:
+        print_event:
+          pretty: true

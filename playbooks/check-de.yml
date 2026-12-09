@@ -1,0 +1,52 @@
+---
+# Proves, on the VM, whether a decision environment image can run the Service Bus source.
+#   ansible-playbook playbooks/check-de.yml
+#   ansible-playbook playbooks/check-de.yml -e eda_de_image=aap.whlab.internal/whlab-de:1.0
+# It pulls the image as the install user (rootless podman) and imports the module the
+# ansible.eda.azure_service_bus plugin needs. Run it before configure.yml --tags eda.
+- name: Check a decision environment can import azure.servicebus
+  hosts: aap_vm
+  gather_facts: false
+  tasks:
+    - name: Log in to the registry
+      ansible.builtin.command:
+        argv:
+          - podman
+          - login
+          - "{{ eda_de_image.split('/')[0] }}"
+          - --username
+          - "{{ rh_registry_username }}"
+          - --password-stdin
+          - --tls-verify={{ 'true' if eda_de_image.startswith('registry.redhat.io') else 'false' }}
+        stdin: "{{ rh_registry_password }}"
+      no_log: true
+      changed_when: false
+
+    - name: Import the Service Bus client library inside the image
+      ansible.builtin.command:
+        argv:
+          - podman
+          - run
+          - --rm
+          - --entrypoint
+          - python3
+          - --tls-verify={{ 'true' if eda_de_image.startswith('registry.redhat.io') else 'false' }}
+          - "{{ eda_de_image }}"
+          - -c
+          - "import azure.servicebus.aio, aiohttp, importlib.metadata as m; print('azure-servicebus', m.version('azure-servicebus'))"
+      register: whlab_de_import
+      changed_when: false
+      failed_when: false
+
+    - name: Report the result
+      ansible.builtin.debug:
+        msg: >-
+          {{ eda_de_image }}:
+          {{ 'OK - ' ~ (whlab_de_import.stdout | trim) if whlab_de_import.rc == 0
+             else 'MISSING - build decision-environment/ and set eda_de_image. ' ~ (whlab_de_import.stderr | default('') | trim | truncate(300)) }}
+
+    - name: Fail when the image cannot run the source
+      ansible.builtin.assert:
+        that: whlab_de_import.rc == 0
+        fail_msg: The image has no azure.servicebus. Build decision-environment/ (see its execution-environment.yml).
+        quiet: true

@@ -1,0 +1,11 @@
+---
+# Collections for the control node (your Mac). Versions are floors: AAP 2.6 certified content.
+# Source is Red Hat Automation Hub (certified) via ansible.cfg. Needs an offline token:
+#   https://console.redhat.com/ansible/automation-hub/token
+collections:
+  - name: ansible.platform
+    version: ">=2.6.0"
+  - name: ansible.controller
+    version: ">=4.7.0"
+  - name: ansible.eda
+    version: ">=2.9.0"

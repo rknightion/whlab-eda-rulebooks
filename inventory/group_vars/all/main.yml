@@ -1,0 +1,83 @@
+---
+# Non-secret defaults for the whole lab. Override with -e or a host_vars file.
+
+# ---- AAP host --------------------------------------------------------------------------
+aap_fqdn: aap.whlab.internal
+aap_private_ip: 10.61.1.10
+aap_install_user: azureuser
+
+# ---- Installer (AAP 2.6 containerized, growth topology) --------------------------------
+# Give exactly one of these. The tarball is the "Ansible Automation Platform 2.6
+# Containerized Setup" download from the Red Hat Customer Portal (online installer).
+aap_installer_local_path: "{{ lookup('ansible.builtin.env', 'WHLAB_AAP_INSTALLER_FILE') }}"
+aap_installer_url: "{{ lookup('ansible.builtin.env', 'WHLAB_AAP_INSTALLER_URL') }}"
+aap_installer_dir: "/home/{{ aap_install_user }}/aap-installer"
+# Growth topology on 16 GB needs hub_seed_collections=false (32 GB is required to seed).
+aap_hub_seed_collections: false
+aap_controller_percent_memory_capacity: 0.5
+aap_install_timeout_seconds: 5400
+# Set true to re-run the installer on an already installed host (upgrade or repair).
+aap_force_install: false
+
+# Red Hat subscription manager. Leave both empty on a pay-as-you-go RHEL image: Azure RHUI
+# already provides BaseOS and AppStream. Set both for a BYOS image.
+rhsm_activation_key: "{{ lookup('ansible.builtin.env', 'WHLAB_RHSM_ACTIVATION_KEY') }}"
+rhsm_org_id: "{{ lookup('ansible.builtin.env', 'WHLAB_RHSM_ORG_ID') }}"
+
+# ---- AAP API (configure.yml) -----------------------------------------------------------
+# Through the Bastion HTTPS tunnel. The installer CA does not list 127.0.0.1, so the lab
+# turns certificate validation off for this one hop. See README.md, "Decisions".
+aap_api_url: https://127.0.0.1:8443
+aap_api_validate_certs: false
+aap_api_timeout: 120
+aap_admin_user: admin
+
+# URL the EDA activation containers use to reach the gateway on the same VM.
+eda_aap_internal_url: "https://{{ aap_fqdn }}"
+eda_aap_verify_ssl: false
+
+# ---- Controller objects ----------------------------------------------------------------
+whlab_org: whlab
+whlab_svc_user: whlab-svc
+whlab_target_host: whlab-target
+# Address the controller job uses to SSH to the VM it runs on.
+whlab_target_address: "{{ aap_private_ip }}"
+whlab_target_user: "{{ aap_install_user }}"
+whlab_ssh_key_file: "{{ lookup('ansible.builtin.env', 'WHLAB_SSH_KEY_FILE') }}"
+whlab_job_template: whlab-remediate
+whlab_remediation_label: restart_demo_service
+
+# ---- Git project (rulebooks and remediation playbook) ----------------------------------
+# AAP clones this on the VM, so the VM needs to reach it. The repository root must be the
+# contents of this ansible/ directory (rulebooks/ and playbooks/ at the top level).
+eda_project_url: "{{ lookup('ansible.builtin.env', 'WHLAB_PROJECT_URL') }}"
+eda_project_branch: main
+controller_project_url: "{{ eda_project_url }}"
+controller_project_branch: "{{ eda_project_branch }}"
+
+# ---- EDA objects -----------------------------------------------------------------------
+eda_project_name: whlab-rulebooks
+controller_project_name: whlab-playbooks
+eda_sb_queue_name: grafana-alerts
+
+# Supported decision environment first. check-de.yml proves whether it has azure-servicebus.
+# If it does not, build decision-environment/, push it, and set eda_de_image to that image.
+eda_de_name: whlab-de
+eda_de_image: registry.redhat.io/ansible-automation-platform-26/de-supported-rhel9:latest
+eda_de_registry_credential: whlab-registry
+
+# Event stream UUIDs are fixed here on purpose: the URL path is then known before AAP is up
+# and APIM / Application Gateway can be configured in parallel. A UUID is an identifier, the
+# credential is what authenticates.
+eda_es_alerting_name: whlab-es-alerting
+eda_es_alerting_uuid: a03d9f9c-1138-4112-a731-826be796f9e8
+eda_es_irm_name: whlab-es-irm
+eda_es_irm_uuid: d77528cb-be2f-4a1a-aa31-56ce84390d69
+eda_es_path_prefix: /eda-event-streams/api/eda/v1/external_event_stream
+# Headers copied into event.meta.headers. Authorization is always redacted by AAP.
+eda_es_headers: "User-Agent,Content-Type,X-Whlab-Via"
+# false keeps an event stream in test mode (events are captured but not forwarded).
+eda_es_forward_events: true
+
+eda_activation_log_level: info
+eda_activation_restart_policy: always

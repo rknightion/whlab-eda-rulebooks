@@ -1,0 +1,326 @@
+---
+# Config as code for the lab, in three plays. Run after install.yml, with the HTTPS tunnel up.
+#   ansible-playbook playbooks/configure.yml
+#   ansible-playbook playbooks/configure.yml --tags eda
+# Everything is idempotent: a second run reports no change except for credentials, because AAP
+# never returns secret inputs, so the modules cannot compare them.
+- name: Platform gateway - organisation and service user
+  hosts: aap_api
+  gather_facts: false
+  tags: [platform]
+  environment: "{{ aap_api_env }}"
+  tasks:
+    - name: Check the required inputs are present
+      ansible.builtin.assert:
+        that:
+          - aap_admin_password | length > 0
+          - whlab_svc_password | length >= 12
+        fail_msg: Export WHLAB_AAP_ADMIN_PASSWORD and WHLAB_AAP_SVC_PASSWORD (12+ characters), see env.example.
+        quiet: true
+      no_log: true
+
+    - name: Wait for the platform gateway through the tunnel
+      ansible.builtin.uri:
+        url: "{{ aap_api_url }}/api/gateway/v1/ping/"
+        validate_certs: false
+        status_code: 200
+      register: whlab_gateway_ping
+      until: whlab_gateway_ping.status == 200
+      retries: 12
+      delay: 10
+
+    - name: Create the whlab organisation
+      ansible.platform.organization:
+        name: "{{ whlab_org }}"
+        description: Grafana webhook to on-prem reference lab
+
+    - name: Create the service user that EDA uses to launch jobs
+      ansible.platform.user:
+        username: "{{ whlab_svc_user }}"
+        password: "{{ whlab_svc_password }}"
+        first_name: whlab
+        last_name: service
+        update_secrets: false
+      no_log: true
+
+    - name: Make the service user an organisation admin
+      ansible.platform.role_user_assignment:
+        role_definition: Organization Admin
+        object_ids: ["{{ whlab_org }}"]
+        user: "{{ whlab_svc_user }}"
+
+- name: Automation controller - inventory, project and job template
+  hosts: aap_api
+  gather_facts: false
+  tags: [controller]
+  environment: "{{ aap_api_env }}"
+  tasks:
+    - name: Apply the subscription manifest
+      ansible.controller.license:
+        manifest: "{{ aap_manifest_path }}"
+      when: aap_manifest_path | length > 0
+
+    - name: Create the machine credential used to reach whlab-target
+      ansible.controller.credential:
+        name: whlab-target-ssh
+        organization: "{{ whlab_org }}"
+        credential_type: Machine
+        inputs:
+          username: "{{ whlab_target_user }}"
+          ssh_key_data: "{{ lookup('ansible.builtin.file', whlab_ssh_key_file) }}"
+      no_log: true
+      when: whlab_ssh_key_file | length > 0
+
+    - name: Create the source control credential for a private project
+      ansible.controller.credential:
+        name: whlab-scm
+        organization: "{{ whlab_org }}"
+        credential_type: Source Control
+        inputs:
+          username: "{{ scm_username }}"
+          password: "{{ scm_token }}"
+      no_log: true
+      when: scm_token | length > 0
+
+    - name: Create the inventory
+      ansible.controller.inventory:
+        name: whlab
+        organization: "{{ whlab_org }}"
+        description: The AAP VM itself, as the remediation target
+
+    - name: Add the remediation target host
+      ansible.controller.host:
+        name: "{{ whlab_target_host }}"
+        inventory: whlab
+        variables:
+          ansible_host: "{{ whlab_target_address }}"
+          ansible_user: "{{ whlab_target_user }}"
+          ansible_become: true
+
+    - name: Create the project that holds remediate.yml
+      ansible.controller.project:
+        name: "{{ controller_project_name }}"
+        organization: "{{ whlab_org }}"
+        scm_type: git
+        scm_url: "{{ controller_project_url }}"
+        scm_branch: "{{ controller_project_branch }}"
+        scm_update_on_launch: true
+        credential: "{{ 'whlab-scm' if scm_token | length > 0 else omit }}"
+        wait: true
+
+    - name: Create the job template that EDA launches
+      ansible.controller.job_template:
+        name: "{{ whlab_job_template }}"
+        organization: "{{ whlab_org }}"
+        project: "{{ controller_project_name }}"
+        playbook: playbooks/remediate.yml
+        inventory: whlab
+        credentials: "{{ ['whlab-target-ssh'] if whlab_ssh_key_file | length > 0 else omit }}"
+        become_enabled: true
+        # Prompt on launch is what lets EDA pass ansible_eda.event and job_args extra_vars.
+        ask_variables_on_launch: true
+        ask_limit_on_launch: true
+        allow_simultaneous: false
+        job_type: run
+        description: Restart whlab-demo.service for a Grafana alert or IRM alert group
+
+- name: Event-Driven Ansible - credentials, event streams and rulebook activations
+  hosts: aap_api
+  gather_facts: false
+  tags: [eda]
+  environment: "{{ aap_api_env }}"
+  tasks:
+    - name: Check the required inputs are present
+      ansible.builtin.assert:
+        that:
+          - eda_es_hmac_secret | length > 0
+          - eda_es_irm_token | length > 0
+          - eda_sb_listen_connection_string | length > 0
+          - eda_project_url | length > 0
+        fail_msg: >-
+          Export WHLAB_ES_HMAC_SECRET, WHLAB_ES_IRM_TOKEN, WHLAB_SB_LISTEN_CONNECTION_STRING
+          and WHLAB_PROJECT_URL, see env.example.
+        quiet: true
+      no_log: true
+
+    - name: Create the credential type that carries the Service Bus connection string
+      ansible.eda.credential_type:
+        name: whlab Service Bus listener
+        description: Connection string for ansible.eda.azure_service_bus
+        inputs:
+          fields:
+            - id: conn_str
+              type: string
+              label: Service Bus connection string
+              secret: true
+          required: [conn_str]
+        injectors:
+          extra_vars:
+            sb_conn_str: "{{ '{{ conn_str }}' }}"
+
+    - name: Create the Service Bus listener credential
+      ansible.eda.credential:
+        name: whlab-sb-listen
+        organization_name: "{{ whlab_org }}"
+        credential_type_name: whlab Service Bus listener
+        inputs:
+          conn_str: "{{ eda_sb_listen_connection_string }}"
+      no_log: true
+
+    - name: Create the credential EDA uses to call the controller
+      ansible.eda.credential:
+        name: whlab-aap
+        organization_name: "{{ whlab_org }}"
+        credential_type_name: Red Hat Ansible Automation Platform
+        inputs:
+          host: "{{ eda_aap_internal_url }}"
+          username: "{{ whlab_svc_user }}"
+          password: "{{ whlab_svc_password }}"
+          verify_ssl: "{{ eda_aap_verify_ssl | bool }}"
+      no_log: true
+
+    - name: Create the HMAC credential for the Grafana alerting event stream
+      ansible.eda.credential:
+        name: whlab-es-hmac
+        organization_name: "{{ whlab_org }}"
+        credential_type_name: HMAC Event Stream
+        inputs:
+          secret: "{{ eda_es_hmac_secret }}"
+          hash_algorithm: sha256
+          http_header_key: x-grafana-alerting-signature
+          signature_encoding: hex
+      no_log: true
+
+    - name: Create the token credential for the IRM event stream
+      ansible.eda.credential:
+        name: whlab-es-irm-token
+        organization_name: "{{ whlab_org }}"
+        credential_type_name: Token Event Stream
+        inputs:
+          token: "{{ eda_es_irm_token }}"
+          http_header_key: Authorization
+      no_log: true
+
+    - name: Create the source control credential for a private rulebook project
+      ansible.eda.credential:
+        name: whlab-scm
+        organization_name: "{{ whlab_org }}"
+        credential_type_name: Source Control
+        inputs:
+          username: "{{ scm_username }}"
+          password: "{{ scm_token }}"
+      no_log: true
+      when: scm_token | length > 0
+
+    - name: Create the registry credential for the decision environment image
+      ansible.eda.credential:
+        name: "{{ eda_de_registry_credential }}"
+        organization_name: "{{ whlab_org }}"
+        credential_type_name: Container Registry
+        inputs:
+          host: "{{ eda_de_image.split('/')[0] }}"
+          username: "{{ rh_registry_username }}"
+          password: "{{ rh_registry_password }}"
+          verify_ssl: true
+      no_log: true
+      when: rh_registry_username | length > 0
+
+    - name: Create the decision environment
+      ansible.eda.decision_environment:
+        name: "{{ eda_de_name }}"
+        organization_name: "{{ whlab_org }}"
+        image_url: "{{ eda_de_image }}"
+        credential: "{{ eda_de_registry_credential if rh_registry_username | length > 0 else omit }}"
+        pull_policy: always
+
+    - name: Create the rulebook project
+      ansible.eda.project:
+        name: "{{ eda_project_name }}"
+        organization_name: "{{ whlab_org }}"
+        url: "{{ eda_project_url }}"
+        scm_branch: "{{ eda_project_branch }}"
+        credential: "{{ 'whlab-scm' if scm_token | length > 0 else omit }}"
+        wait: true
+      register: whlab_eda_project
+      until: whlab_eda_project is succeeded
+      retries: 6
+      delay: 20
+
+    - name: Create the alerting event stream (HMAC)
+      ansible.eda.event_stream:
+        name: "{{ eda_es_alerting_name }}"
+        organization_name: "{{ whlab_org }}"
+        credential_name: whlab-es-hmac
+        uuid: "{{ eda_es_alerting_uuid }}"
+        headers: "{{ eda_es_headers }}"
+        forward_events: "{{ eda_es_forward_events | bool }}"
+
+    - name: Create the IRM event stream (token)
+      ansible.eda.event_stream:
+        name: "{{ eda_es_irm_name }}"
+        organization_name: "{{ whlab_org }}"
+        credential_name: whlab-es-irm-token
+        uuid: "{{ eda_es_irm_uuid }}"
+        headers: "{{ eda_es_headers }}"
+        forward_events: "{{ eda_es_forward_events | bool }}"
+
+    - name: Create the Service Bus activation
+      ansible.eda.rulebook_activation:
+        name: whlab-servicebus
+        description: Pull Grafana alerts from the Service Bus queue (path A and B-queue)
+        organization_name: "{{ whlab_org }}"
+        project_name: "{{ eda_project_name }}"
+        rulebook_name: servicebus.yml
+        decision_environment_name: "{{ eda_de_name }}"
+        eda_credentials: [whlab-sb-listen, whlab-aap]
+        extra_vars: "sb_queue_name: {{ eda_sb_queue_name }}"
+        log_level: "{{ eda_activation_log_level }}"
+        restart_policy: "{{ eda_activation_restart_policy }}"
+        restart_on_project_update: true
+        state: enabled
+
+    - name: Create the alerting event stream activation
+      ansible.eda.rulebook_activation:
+        name: whlab-eventstream-alerting
+        description: Grafana alerting webhooks via APIM or Application Gateway (path B and C)
+        organization_name: "{{ whlab_org }}"
+        project_name: "{{ eda_project_name }}"
+        rulebook_name: eventstream.yml
+        decision_environment_name: "{{ eda_de_name }}"
+        eda_credentials: [whlab-aap]
+        event_streams:
+          - event_stream: "{{ eda_es_alerting_name }}"
+            source_name: alerting_stream
+        log_level: "{{ eda_activation_log_level }}"
+        restart_policy: "{{ eda_activation_restart_policy }}"
+        restart_on_project_update: true
+        state: enabled
+
+    - name: Create the IRM event stream activation
+      ansible.eda.rulebook_activation:
+        name: whlab-eventstream-irm
+        description: Grafana IRM outgoing webhooks via APIM or Application Gateway
+        organization_name: "{{ whlab_org }}"
+        project_name: "{{ eda_project_name }}"
+        rulebook_name: eventstream_irm.yml
+        decision_environment_name: "{{ eda_de_name }}"
+        eda_credentials: [whlab-aap]
+        event_streams:
+          - event_stream: "{{ eda_es_irm_name }}"
+            source_name: irm_stream
+        log_level: "{{ eda_activation_log_level }}"
+        restart_policy: "{{ eda_activation_restart_policy }}"
+        restart_on_project_update: true
+        state: enabled
+
+    - name: Write the event stream paths for APIM and Application Gateway
+      ansible.builtin.copy:
+        dest: "{{ playbook_dir }}/../artifacts/event-stream-paths.json"
+        content: "{{ whlab_paths | to_nice_json }}\n"
+        mode: "0644"
+      delegate_to: localhost
+      vars:
+        whlab_paths:
+          es_alerting_path: "{{ eda_es_path_prefix }}/{{ eda_es_alerting_uuid }}/post/"
+          es_irm_path: "{{ eda_es_path_prefix }}/{{ eda_es_irm_uuid }}/post/"
+          note: Use these as es-alerting-path and es-irm-path. Host is the APIM or Application Gateway name, never this VM.

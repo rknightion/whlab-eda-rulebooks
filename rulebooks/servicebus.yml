@@ -1,0 +1,40 @@
+---
+# Path A and B-queue: Grafana (or APIM) puts the alerting webhook JSON on the Service Bus queue
+# and EDA pulls it. No inbound connection to the VM.
+#
+# The ansible.eda.azure_service_bus plugin (ansible/event-driven-ansible, v2.13) emits:
+#   {"body": <message body, parsed as JSON when it parses, otherwise a string>,
+#    "meta": {"message_id": "<service bus message id>"}}
+# so the Grafana payload is event.body.* here, not event.payload.* as with an event stream.
+# The plugin completes the message as soon as it queues the event, before any rule runs:
+# a failed job is not retried by Service Bus and never reaches the dead-letter queue.
+#
+# Variables, supplied by the activation:
+#   sb_conn_str    from the whlab-sb-listen credential (eda-listen SAS connection string)
+#   sb_queue_name  from the activation extra vars (grafana-alerts)
+- name: whlab Grafana alerts from Azure Service Bus
+  hosts: all
+  sources:
+    - name: grafana_alerts_queue
+      ansible.eda.azure_service_bus:
+        conn_str: "{{ sb_conn_str }}"
+        queue_name: "{{ sb_queue_name }}"
+        logging_enable: false
+  rules:
+    - name: Firing alert asks for the demo service restart
+      condition: >-
+        event.body.status == "firing"
+        and event.body.commonLabels.remediation == "restart_demo_service"
+      action:
+        run_job_template:
+          name: whlab-remediate
+          organization: whlab
+          job_args:
+            extra_vars:
+              whlab_source: servicebus
+
+    - name: Resolved notification is logged only
+      condition: event.body.status == "resolved"
+      action:
+        print_event:
+          pretty: true

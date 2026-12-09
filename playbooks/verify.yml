@@ -1,0 +1,34 @@
+---
+# Read-only check after configure.yml: shows the event stream URLs AAP generated, how many events
+# each has received, and the state of each activation.
+#   ansible-playbook playbooks/verify.yml
+- name: Show event streams and activations
+  hosts: aap_api
+  gather_facts: false
+  environment: "{{ aap_api_env }}"
+  tasks:
+    - name: Read the event streams
+      ansible.eda.event_stream_info:
+      register: whlab_streams
+
+    - name: Read the rulebook activations
+      ansible.eda.rulebook_activation_info:
+      register: whlab_activations
+
+    - name: Show what each event stream has received
+      ansible.builtin.debug:
+        msg: >-
+          {{ item.name }}: {{ item.events_received | default(0) }} events,
+          last at {{ item.last_event_received_at | default('never') }},
+          forwarding {{ 'off (test mode)' if item.test_mode | default(false) else 'on' }},
+          path {{ eda_es_path_prefix }}/{{ item.uuid }}/post/
+      loop: "{{ whlab_streams.event_streams | default([]) }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Show the state of each activation
+      ansible.builtin.debug:
+        msg: "{{ item.name }}: {{ item.status | default('unknown') }} ({{ item.status_message | default('') }})"
+      loop: "{{ whlab_activations.activations | default([]) }}"
+      loop_control:
+        label: "{{ item.name }}"

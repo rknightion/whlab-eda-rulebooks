@@ -1,0 +1,36 @@
+---
+# Path B and C: Grafana alerting webhooks arrive at an EDA event stream (HMAC verified by AAP).
+#
+# The webhook source below is a placeholder. The whlab-eventstream-alerting activation maps the
+# event stream whlab-es-alerting onto source name alerting_stream, and AAP swaps the source for
+# eda.builtin.pg_listener at start. The rules, conditions and actions are unchanged by the swap.
+# The placeholder also lets you test the rulebook locally with ansible-rulebook and curl.
+#
+# An event stream delivers:
+#   {"payload": <Grafana alerting webhook JSON>,
+#    "meta": {"endpoint": "...", "eda_event_stream_name": "...", "headers": {...}}}
+- name: whlab Grafana alerts from the alerting event stream
+  hosts: all
+  sources:
+    - name: alerting_stream
+      ansible.eda.webhook:
+        host: 0.0.0.0
+        port: 5000
+  rules:
+    - name: Firing alert asks for the demo service restart
+      condition: >-
+        event.payload.status == "firing"
+        and event.payload.commonLabels.remediation == "restart_demo_service"
+      action:
+        run_job_template:
+          name: whlab-remediate
+          organization: whlab
+          job_args:
+            extra_vars:
+              whlab_source: eventstream-alerting
+
+    - name: Resolved notification is logged only
+      condition: event.payload.status == "resolved"
+      action:
+        print_event:
+          pretty: true

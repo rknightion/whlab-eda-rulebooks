@@ -1,0 +1,15 @@
+---
+# Shared by install.yml and remediate.yml. Idempotent: reports no change when the unit is current.
+- name: Install the whlab-demo unit
+  ansible.builtin.copy:
+    src: "{{ playbook_dir | dirname }}/files/whlab-demo.service"
+    dest: /etc/systemd/system/whlab-demo.service
+    mode: "0644"
+  register: whlab_demo_unit
+
+- name: Enable and start the whlab-demo unit
+  ansible.builtin.systemd_service:
+    name: whlab-demo.service
+    enabled: true
+    state: started
+    daemon_reload: "{{ whlab_demo_unit is changed }}"

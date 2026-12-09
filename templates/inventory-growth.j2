@@ -1,0 +1,47 @@
+# Rendered by playbooks/install.yml. AAP 2.6 containerized installer, growth topology (all-in-one),
+# online installation. Layout follows the example in Red Hat's "Configure the inventory file" page.
+# The installer runs on the AAP host itself, so ansible_connection=local.
+
+[automationgateway]
+{{ aap_fqdn }}
+
+[automationcontroller]
+{{ aap_fqdn }}
+
+[automationhub]
+{{ aap_fqdn }}
+
+[automationeda]
+{{ aap_fqdn }}
+
+[database]
+{{ aap_fqdn }}
+
+[all:vars]
+ansible_connection=local
+
+postgresql_admin_username=postgres
+postgresql_admin_password={{ aap_db_password }}
+
+registry_username={{ rh_registry_username }}
+registry_password={{ rh_registry_password }}
+
+redis_mode=standalone
+
+gateway_admin_password={{ aap_admin_password }}
+gateway_pg_host={{ aap_fqdn }}
+gateway_pg_password={{ aap_db_password }}
+
+controller_admin_password={{ aap_admin_password }}
+controller_pg_host={{ aap_fqdn }}
+controller_pg_password={{ aap_db_password }}
+controller_percent_memory_capacity={{ aap_controller_percent_memory_capacity }}
+
+hub_admin_password={{ aap_admin_password }}
+hub_pg_host={{ aap_fqdn }}
+hub_pg_password={{ aap_db_password }}
+hub_seed_collections={{ aap_hub_seed_collections | bool | lower }}
+
+eda_admin_password={{ aap_admin_password }}
+eda_pg_host={{ aap_fqdn }}
+eda_pg_password={{ aap_db_password }}

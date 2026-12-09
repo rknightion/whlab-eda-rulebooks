@@ -1,0 +1,11 @@
+# Local-only inputs and outputs. Nothing here may be committed.
+inventory/hosts.yml
+env.local
+/secrets*.yml
+*.retry
+.ansible/
+collections/
+artifacts/
+*.tar.gz
+*.zip
+.vault_pass

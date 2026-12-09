@@ -1,0 +1,18 @@
+[Unit]
+Description=whlab demo service (restart target for Grafana alert remediation)
+After=network.target
+
+[Service]
+Type=simple
+ExecStartPre=/usr/bin/install -d -m 0755 /var/lib/whlab
+ExecStartPre=/bin/sh -c 'date --utc +%%Y-%%m-%%dT%%H:%%M:%%SZ > /var/lib/whlab/demo-last-start'
+ExecStart=/usr/bin/sleep infinity
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

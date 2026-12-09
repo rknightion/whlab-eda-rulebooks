@@ -1,0 +1,164 @@
+---
+# Installs AAP 2.6 (containerized, growth topology) on the single RHEL 9 VM and prepares the
+# demo target. Reach the VM through the Bastion SSH tunnel first (see README.md).
+#   ansible-playbook playbooks/install.yml
+- name: Install Ansible Automation Platform 2.6 on the lab VM
+  hosts: aap_vm
+  gather_facts: true
+  vars:
+    aap_marker: "/home/{{ aap_install_user }}/aap/.whlab-installed"
+  tasks:
+    - name: Check the required inputs are present
+      ansible.builtin.assert:
+        that:
+          - rh_registry_username | length > 0
+          - rh_registry_password | length > 0
+          - aap_admin_password | length >= 12
+          - aap_db_password | length >= 12
+          - (aap_installer_local_path | length > 0) or (aap_installer_url | length > 0)
+        fail_msg: >-
+          Missing input. Export the WHLAB_* variables listed in env.example
+          (registry service account, AAP and database passwords of 12+ characters,
+          and the installer tarball path or URL).
+        quiet: true
+      no_log: true
+      tags: [always]
+
+    - name: Check the host meets the tested growth-topology minimum
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['distribution'] == 'RedHat'
+          - ansible_facts['distribution_version'] is version('9.6', '>=')
+          - ansible_facts['memtotal_mb'] >= 15000
+          - ansible_facts['processor_vcpus'] >= 4
+        fail_msg: >-
+          AAP 2.6 containerized needs RHEL 9.6 or later, 4 vCPU and 16 GB RAM.
+          Found {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }},
+          {{ ansible_facts['processor_vcpus'] }} vCPU, {{ ansible_facts['memtotal_mb'] }} MB.
+        quiet: true
+      tags: [prepare]
+
+    - name: Prepare the host
+      tags: [prepare]
+      block:
+        - name: Set the host name to the AAP FQDN
+          ansible.builtin.hostname:
+            name: "{{ aap_fqdn }}"
+          become: true
+
+        - name: Make the FQDN resolve locally
+          ansible.builtin.lineinfile:
+            path: /etc/hosts
+            regexp: "\\s{{ aap_fqdn | regex_escape }}(\\s|$)"
+            line: "{{ aap_private_ip }} {{ aap_fqdn }} aap"
+            mode: "0644"
+          become: true
+
+        - name: Register with Red Hat Subscription Manager
+          ansible.builtin.command:
+            argv: [subscription-manager, register, "--activationkey={{ rhsm_activation_key }}", "--org={{ rhsm_org_id }}"]
+            creates: /etc/pki/consumer/cert.pem
+          become: true
+          no_log: true
+          when: rhsm_activation_key | length > 0 and rhsm_org_id | length > 0
+
+        - name: Install the packages the installer needs
+          ansible.builtin.dnf:
+            name:
+              - ansible-core
+              - git-core
+              - rsync
+              - tar
+            state: present
+          become: true
+
+        - name: Keep the install user's services running after logout (rootless podman)
+          ansible.builtin.command:
+            argv: [loginctl, enable-linger, "{{ aap_install_user }}"]
+            creates: "/var/lib/systemd/linger/{{ aap_install_user }}"
+          become: true
+
+    - name: Unpack the installer
+      tags: [installer]
+      block:
+        - name: Create the installer directory
+          ansible.builtin.file:
+            path: "{{ aap_installer_dir }}"
+            state: directory
+            mode: "0750"
+
+        - name: Copy the installer tarball from the control node
+          ansible.builtin.unarchive:
+            src: "{{ aap_installer_local_path }}"
+            dest: "{{ aap_installer_dir }}"
+            extra_opts: [--strip-components=1]
+            creates: "{{ aap_installer_dir }}/inventory-growth"
+          when: aap_installer_local_path | length > 0
+
+        - name: Download the installer tarball on the VM
+          ansible.builtin.unarchive:
+            src: "{{ aap_installer_url }}"
+            dest: "{{ aap_installer_dir }}"
+            remote_src: true
+            extra_opts: [--strip-components=1]
+            creates: "{{ aap_installer_dir }}/inventory-growth"
+          when: aap_installer_local_path | length == 0 and aap_installer_url | length > 0
+
+        - name: Render the growth-topology inventory
+          ansible.builtin.template:
+            src: inventory-growth.j2
+            dest: "{{ aap_installer_dir }}/inventory-whlab"
+            mode: "0600"
+          no_log: true
+
+    - name: Check whether AAP is already installed
+      ansible.builtin.stat:
+        path: "{{ aap_marker }}"
+      register: whlab_aap_marker
+      tags: [installer]
+
+    - name: Run the containerized installer
+      ansible.builtin.command:
+        cmd: ansible-playbook -i inventory-whlab ansible.containerized_installer.install
+        chdir: "{{ aap_installer_dir }}"
+      environment:
+        ANSIBLE_LOG_PATH: "{{ aap_installer_dir }}/install.log"
+      async: "{{ aap_install_timeout_seconds }}"
+      poll: 60
+      changed_when: true
+      when: aap_force_install | bool or not whlab_aap_marker.stat.exists
+      register: whlab_aap_install
+      tags: [installer]
+
+    - name: Remember that the installer finished
+      ansible.builtin.copy:
+        dest: "{{ aap_marker }}"
+        content: "installed by whlab install.yml\n"
+        force: false
+        mode: "0644"
+      tags: [installer]
+
+    - name: Wait for the platform gateway
+      ansible.builtin.uri:
+        url: "https://{{ aap_fqdn }}/api/gateway/v1/ping/"
+        validate_certs: false
+        status_code: 200
+      register: whlab_ping
+      until: whlab_ping.status == 200
+      retries: 30
+      delay: 20
+      tags: [verify]
+
+    - name: Fetch the installer CA certificate
+      ansible.builtin.fetch:
+        src: "/home/{{ aap_install_user }}/aap/tls/ca.cert"
+        dest: "{{ playbook_dir }}/../artifacts/aap-ca.crt"
+        flat: true
+      tags: [verify]
+
+    - name: Install the demo service the remediation restarts
+      ansible.builtin.include_tasks: tasks/demo_service.yml
+      args:
+        apply:
+          become: true
+      tags: [demo]
