@@ -14,6 +14,14 @@
 # run that dies in between leaves a record the next delivery reconciles: if the unit has been started
 # since the alert began, the restart is not repeated. Markers older than whlab_marker_retention_hours
 # are deleted. Dry runs keep their markers in a separate directory.
+#
+# Every authorised alert the job handles gets exactly one line in the remediation log, with action=
+#   restart          the demo service was restarted for it
+#   skip-recovered   the unit had already been started since the alert began, so no restart
+#   skip-duplicate   the same target, action and episode is already done, or is being done by another job
+#                    (a pending marker younger than whlab_pending_grace_seconds); no restart, markers untouched
+# (action=dry-run on a command-line replay). Parallel alerts from one episode therefore log one restart and
+# the rest as skip-duplicate, and never vanish silently.
 - name: Remediate a Grafana alert by restarting the demo service
   hosts: whlab-target
   gather_facts: false
@@ -23,6 +31,7 @@
   vars:
     whlab_source: unknown
     whlab_marker_retention_hours: 24
+    whlab_pending_grace_seconds: 120
     whlab_known_sources: [servicebus, servicebus-irm, eventstream-alerting, eventstream-irm]
     # Test settings. Only a command-line replay may set these: under the controller they must be absent.
     whlab_is_dry_run: "{{ whlab_dry_run | default(false) | bool }}"
@@ -145,25 +154,45 @@
         label: "{{ item.0.fingerprint }} {{ item.1 }}"
       register: whlab_seen
 
-    - name: Work out which remediations are new, and which were interrupted
+    - name: Work out which remediations are new, which are duplicates and which were interrupted
       ansible.builtin.set_fact:
-        whlab_new_items: >-
-          {{ whlab_items if (whlab_is_forced | bool)
-             else (whlab_items | zip(whlab_seen.results[0::2]) | rejectattr('1.stat.exists') | map(attribute='0') | list) }}
-        whlab_interrupted: >-
-          {{ whlab_items | zip(whlab_seen.results[0::2], whlab_seen.results[1::2])
-             | rejectattr('1.stat.exists') | selectattr('2.stat.exists') | map(attribute='0.fingerprint') | list }}
+        whlab_split: "{{ whlab_split_json | from_json }}"
+      vars:
+        whlab_now_epoch: "{{ now(utc=true).timestamp() | int }}"
+        # Done marker: duplicate. Pending marker younger than the grace period: another job is on it, so duplicate.
+        # Older pending marker without a done marker: the earlier run died, so it is reconciled below.
+        whlab_split_json: |-
+          {%- set new = [] -%}
+          {%- set dup = [] -%}
+          {%- set interrupted = [] -%}
+          {%- for i in whlab_items -%}
+            {%- set done = whlab_seen.results[loop.index0 * 2] -%}
+            {%- set pend = whlab_seen.results[loop.index0 * 2 + 1] -%}
+            {%- set age = (whlab_now_epoch | int) - (pend.stat.mtime | default(0) | int) -%}
+            {%- set in_progress = pend.stat.exists and age < (whlab_pending_grace_seconds | int) -%}
+            {%- if not (whlab_is_forced | bool) and (done.stat.exists or in_progress) -%}
+              {%- set _ = dup.append(i) -%}
+            {%- else -%}
+              {%- set _ = new.append(i) -%}
+              {%- if pend.stat.exists and not done.stat.exists -%}
+                {%- set _ = interrupted.append(i.fingerprint) -%}
+              {%- endif -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ {'new': new, 'dup': dup, 'interrupted': interrupted} | to_json }}
+
+    - name: Set the new and interrupted remediations apart from the duplicates
+      ansible.builtin.set_fact:
+        whlab_new_items: "{{ whlab_split.new }}"
+        whlab_dup_items: "{{ whlab_split.dup }}"
+        whlab_interrupted: "{{ whlab_split.interrupted }}"
 
     - name: Report remediations that were skipped as duplicates
       ansible.builtin.debug:
         msg: >-
-          Already handled, skipping:
-          {{ whlab_items | map(attribute='fingerprint') | difference(whlab_new_items | map(attribute='fingerprint')) | join(', ') }}
-      when: whlab_new_items | length < whlab_items | length
-
-    - name: Stop when every remediation was already handled
-      ansible.builtin.meta: end_play
-      when: whlab_new_items | length == 0
+          Already done or in progress for this target, action and episode, logging skip-duplicate:
+          {{ whlab_dup_items | map(attribute='fingerprint') | join(', ') }}
+      when: whlab_dup_items | length > 0
 
     - name: Report remediations whose previous run did not finish
       ansible.builtin.debug:
@@ -196,7 +225,9 @@
 
     - name: Plan a dry run, nothing is restarted
       ansible.builtin.set_fact:
-        whlab_plan: "{{ whlab_new_items | map('combine', {'verb': 'dry-run'}) | list }}"
+        whlab_plan: >-
+          {{ (whlab_new_items | map('combine', {'verb': 'dry-run'}) | list)
+             + (whlab_dup_items | map('combine', {'verb': 'skip-duplicate'}) | list) }}
       when: whlab_is_dry_run | bool
 
     - name: Plan the restart, skipping alerts the unit has already recovered from
@@ -211,6 +242,9 @@
             {%- set s = whlab_epochs[loop.index] | int -%}
             {%- set recovered = (whlab_unit_active | bool) and s > 0 and (whlab_epochs[0] | int) > s -%}
             {%- set _ = out.append(i | combine({'verb': 'skip-recovered' if recovered else 'restart'})) -%}
+          {%- endfor -%}
+          {%- for i in whlab_dup_items -%}
+            {%- set _ = out.append(i | combine({'verb': 'skip-duplicate'})) -%}
           {%- endfor -%}
           {{ out | to_json }}
       when: not whlab_is_dry_run | bool
@@ -247,7 +281,7 @@
         dest: "{{ whlab_state_path }}/handled/{{ item.key }}.done"
         content: "{{ item | combine({'status': 'done', 'result': item.verb, 'at': whlab_now}) | to_json }}\n"
         mode: "0644"
-      loop: "{{ whlab_plan }}"
+      loop: "{{ whlab_plan | rejectattr('verb', 'equalto', 'skip-duplicate') | list }}"
       loop_control:
         label: "{{ item.fingerprint }}"
 
@@ -255,6 +289,6 @@
       ansible.builtin.file:
         path: "{{ whlab_state_path }}/handled/{{ item.key }}.pending"
         state: absent
-      loop: "{{ whlab_plan }}"
+      loop: "{{ whlab_plan | rejectattr('verb', 'equalto', 'skip-duplicate') | list }}"
       loop_control:
         label: "{{ item.fingerprint }}"

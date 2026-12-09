@@ -37,12 +37,13 @@ test:
       -e whlab_become=false -e whlab_dry_run=true \
       -e "whlab_log_dir=$tmp/log" -e "whlab_state_dir=$tmp/state" -e "@$1"; }; \
     for f in tests/events/*.json tests/events/reject/*.json; do echo "== $f"; replay "$f"; done; \
-    echo "== replay of a delivered event, must be skipped as a duplicate"; \
+    echo "== replay of a delivered event, must be logged as skip-duplicate and restart nothing"; \
     replay tests/events/alerting-firing-servicebus.json | tee "$tmp/dup.out"; \
     cat "$tmp/log/remediations.log"; \
-    grep -q "Already handled, skipping" "$tmp/dup.out" || { echo "FAIL: duplicate was not skipped"; exit 1; }; \
-    test "$(wc -l < "$tmp/log/remediations.log")" -eq 3 || { echo "FAIL: expected 3 log lines (2 episodes of one alert, 1 IRM alert group)"; exit 1; }; \
-    test "$(grep -c "fingerprint=c6eadffa33fcdf37 " "$tmp/log/remediations.log")" -eq 2 || { echo "FAIL: two firing episodes must each log once"; exit 1; }; \
+    grep -q "logging skip-duplicate" "$tmp/dup.out" || { echo "FAIL: duplicate was not skipped"; exit 1; }; \
+    test "$(grep -c "action=dry-run " "$tmp/log/remediations.log")" -eq 3 || { echo "FAIL: expected 3 handled lines (2 episodes of one alert, 1 IRM alert group)"; exit 1; }; \
+    test "$(grep -c "action=skip-duplicate " "$tmp/log/remediations.log")" -ge 1 || { echo "FAIL: a duplicate delivery must log action=skip-duplicate"; exit 1; }; \
+    test "$(grep "fingerprint=c6eadffa33fcdf37 " "$tmp/log/remediations.log" | grep -c "action=dry-run ")" -eq 2 || { echo "FAIL: two firing episodes must each be handled once"; exit 1; }; \
     ! grep -qi reject "$tmp/log/remediations.log" || { echo "FAIL: an unauthorised event started a remediation"; exit 1; }; \
     test -d "$tmp/state/dry-run/handled" && ! test -e "$tmp/state/handled" || { echo "FAIL: dry-run state leaked into the real state dir"; exit 1; }; \
     rm -rf "$tmp"
