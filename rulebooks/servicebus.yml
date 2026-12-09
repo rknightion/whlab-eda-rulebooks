@@ -12,9 +12,15 @@
 # Two payload shapes arrive on this queue: the Grafana alerting webhook (status, commonLabels, alerts) and
 # the IRM outgoing webhook (event.type, alert_group). Each has its own rules below.
 #
+# Authorisation: a rule launches the job template only for an approved remediation label on an allowed
+# target (and, for IRM, from an allowed integration). Anything else matches no rule and is dropped.
+#
 # Variables, supplied by the activation:
-#   sb_conn_str    from the whlab-sb-listen credential (eda-listen SAS connection string)
-#   sb_queue_name  from the activation extra vars (grafana-alerts)
+#   sb_conn_str                 from the whlab-sb-listen credential (eda-listen SAS connection string)
+#   sb_queue_name               from the activation extra vars (grafana-alerts)
+#   whlab_allowed_actions       from vars/remediation-policy.yml via the activation extra vars
+#   whlab_allowed_targets       same
+#   whlab_irm_integration_ids   same
 - name: whlab Grafana alerts from Azure Service Bus
   hosts: all
   sources:
@@ -27,7 +33,8 @@
     - name: Firing alert asks for the demo service restart
       condition: >-
         event.body.status == "firing"
-        and event.body.commonLabels.remediation == "restart_demo_service"
+        and event.body.commonLabels.remediation in vars.whlab_allowed_actions
+        and event.body.commonLabels.target_host in vars.whlab_allowed_targets
       action:
         run_job_template:
           name: whlab-remediate
@@ -46,11 +53,16 @@
     # Its body is the IRM event object: event.type "alert group created" plus alert_group.* (see
     # terraform/grafana/payloads/irm-outgoing-webhook-alert-group-created.json). Same extra_vars shape as
     # eventstream_irm.yml; only whlab_source differs. remediate.yml reads event.body.alert_group itself.
+    # The remediation label and target come from the alert that opened the group:
+    # alert_group.last_alert.payload.commonLabels.
     - name: New IRM alert group asks for the demo service restart
       condition: >-
         event.body.alert_group.id is defined
         and event.body.event.type == "alert group created"
         and event.body.alert_group.state != "resolved"
+        and event.body.alert_group.integration_id in vars.whlab_irm_integration_ids
+        and event.body.alert_group.last_alert.payload.commonLabels.remediation in vars.whlab_allowed_actions
+        and event.body.alert_group.last_alert.payload.commonLabels.target_host in vars.whlab_allowed_targets
       action:
         run_job_template:
           name: whlab-remediate

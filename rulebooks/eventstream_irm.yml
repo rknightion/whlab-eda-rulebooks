@@ -5,7 +5,13 @@
 # The IRM webhook body must carry the alert group, either by turning on "Forward whole payload"
 # or with a data template that emits {"alert_group": {"id": ..., "title": ..., "state": ...}}.
 # The fields used here are the documented alert group template fields:
-# alert_group.id, alert_group.title, alert_group.state.
+# alert_group.id, alert_group.title, alert_group.state, plus alert_group.integration_id and the alert that
+# opened the group (alert_group.last_alert.payload.commonLabels), which carry the remediation label and target.
+#
+# Authorisation: the rule launches the job template only for an alert group from an allowed integration
+# whose alert carries an approved remediation label on an allowed target. The lists come from
+# vars/remediation-policy.yml through the activation extra vars (vars.whlab_irm_integration_ids,
+# vars.whlab_allowed_actions, vars.whlab_allowed_targets); anything else matches no rule.
 - name: whlab Grafana IRM alert groups from the IRM event stream
   hosts: all
   sources:
@@ -17,7 +23,11 @@
     - name: New IRM alert group asks for the demo service restart
       condition: >-
         event.payload.alert_group.id is defined
+        and event.payload.event.type == "alert group created"
         and event.payload.alert_group.state != "resolved"
+        and event.payload.alert_group.integration_id in vars.whlab_irm_integration_ids
+        and event.payload.alert_group.last_alert.payload.commonLabels.remediation in vars.whlab_allowed_actions
+        and event.payload.alert_group.last_alert.payload.commonLabels.target_host in vars.whlab_allowed_targets
       action:
         run_job_template:
           name: whlab-remediate

@@ -9,6 +9,10 @@
 # An event stream delivers:
 #   {"payload": <Grafana alerting webhook JSON>,
 #    "meta": {"endpoint": "...", "eda_event_stream_name": "...", "headers": {...}}}
+#
+# Authorisation: the rule launches the job template only for an approved remediation label on an allowed
+# target. The lists come from vars/remediation-policy.yml through the activation extra vars
+# (vars.whlab_allowed_actions, vars.whlab_allowed_targets); anything else matches no rule.
 - name: whlab Grafana alerts from the alerting event stream
   hosts: all
   sources:
@@ -20,7 +24,8 @@
     - name: Firing alert asks for the demo service restart
       condition: >-
         event.payload.status == "firing"
-        and event.payload.commonLabels.remediation == "restart_demo_service"
+        and event.payload.commonLabels.remediation in vars.whlab_allowed_actions
+        and event.payload.commonLabels.target_host in vars.whlab_allowed_targets
       action:
         run_job_template:
           name: whlab-remediate

@@ -8,6 +8,12 @@
   hosts: aap_vm
   gather_facts: false
   tasks:
+    - name: Check the image is pinned
+      ansible.builtin.assert:
+        that: eda_de_image[-1] not in [':', '@']
+        fail_msg: Set eda_de_pin (a version tag or sha256 digest) in inventory/group_vars/all/main.yml, or pass -e eda_de_image=<image>.
+        quiet: true
+
     - name: Log in to the registry
       ansible.builtin.command:
         argv:

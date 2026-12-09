@@ -40,14 +40,17 @@
         password: "{{ whlab_svc_password }}"
         first_name: whlab
         last_name: service
-        update_secrets: false
+        # true makes a changed WHLAB_AAP_SVC_PASSWORD take effect. AAP never returns the stored password, so the
+        # task reports changed on every run. The EDA credential below is updated the same way.
+        update_secrets: true
       no_log: true
 
-    - name: Make the service user an organisation admin
+    - name: Take organisation admin away from the service user (earlier runs granted it)
       ansible.platform.role_user_assignment:
         role_definition: Organization Admin
         object_ids: ["{{ whlab_org }}"]
         user: "{{ whlab_svc_user }}"
+        state: absent
 
 - name: Automation controller - inventory, project and job template
   hosts: aap_api
@@ -55,6 +58,14 @@
   tags: [controller]
   environment: "{{ aap_api_env }}"
   tasks:
+    - name: Check the project is pinned
+      ansible.builtin.assert:
+        that:
+          - whlab_project_revision | length > 0
+          - whlab_project_revision not in ['main', 'master', 'HEAD']
+        fail_msg: Set whlab_project_revision to a tag or commit of the rulebook project, never a branch name.
+        quiet: true
+
     - name: Apply the subscription manifest
       ansible.controller.license:
         manifest: "{{ aap_manifest_path }}"
@@ -103,12 +114,15 @@
         organization: "{{ whlab_org }}"
         scm_type: git
         scm_url: "{{ controller_project_url }}"
-        scm_branch: "{{ controller_project_branch }}"
-        scm_update_on_launch: true
+        # A tag or commit, so what the job runs changes only when this variable changes.
+        scm_branch: "{{ whlab_project_revision }}"
+        scm_update_on_launch: false
+        allow_override: false
         credential: "{{ 'whlab-scm' if scm_token | length > 0 else omit }}"
         wait: true
 
     - name: Create the job template that EDA launches
+      register: whlab_template
       ansible.controller.job_template:
         name: "{{ whlab_job_template }}"
         organization: "{{ whlab_org }}"
@@ -117,18 +131,53 @@
         inventory: whlab
         credentials: "{{ ['whlab-target-ssh'] if whlab_ssh_key_file | length > 0 else omit }}"
         become_enabled: true
-        # Prompt on launch is what lets EDA pass ansible_eda.event and job_args extra_vars.
+        limit: "{{ whlab_target_host }}"
+        # Extra variables are the one prompt EDA needs: it passes the event as ansible_eda.event and the source in
+        # whlab_source. remediate.yml refuses anything else that matters when it runs under the controller.
+        # Everything else is fixed on the template.
         ask_variables_on_launch: true
-        ask_limit_on_launch: true
+        ask_limit_on_launch: false
+        ask_inventory_on_launch: false
+        ask_credential_on_launch: false
+        ask_scm_branch_on_launch: false
+        ask_job_type_on_launch: false
+        ask_tags_on_launch: false
+        ask_skip_tags_on_launch: false
+        ask_verbosity_on_launch: false
+        ask_diff_mode_on_launch: false
+        ask_execution_environment_on_launch: false
+        ask_forks_on_launch: false
+        ask_instance_groups_on_launch: false
+        ask_job_slice_count_on_launch: false
+        ask_labels_on_launch: false
+        ask_timeout_on_launch: false
         allow_simultaneous: false
         job_type: run
         description: Restart whlab-demo.service for a Grafana alert or IRM alert group
+
+    - name: Let the service user launch this one job template and nothing else
+      ansible.controller.role_user_assignment:
+        role_definition: JobTemplate Execute
+        object_id: "{{ whlab_template.id }}"
+        user: "{{ whlab_svc_user }}"
+      register: whlab_execute
+      until: whlab_execute is succeeded
+      retries: 6
+      delay: 10
 
 - name: Event-Driven Ansible - credentials, event streams and rulebook activations
   hosts: aap_api
   gather_facts: false
   tags: [eda]
   environment: "{{ aap_api_env }}"
+  vars_files:
+    - ../vars/remediation-policy.yml
+  vars:
+    # What the rulebooks read as vars.* (the lists that decide whether a job is launched at all).
+    whlab_policy_vars:
+      whlab_allowed_actions: "{{ whlab_allowed_actions }}"
+      whlab_allowed_targets: "{{ whlab_allowed_targets }}"
+      whlab_irm_integration_ids: "{{ whlab_irm_integration_ids }}"
   tasks:
     - name: Check the required inputs are present
       ansible.builtin.assert:
@@ -137,9 +186,14 @@
           - eda_es_irm_token | length > 0
           - eda_sb_listen_connection_string | length > 0
           - eda_project_url | length > 0
+          - whlab_project_revision | length > 0
+          - whlab_project_revision not in ['main', 'master', 'HEAD']
+          - eda_de_pin | length > 0
+          - eda_de_pin != 'latest'
         fail_msg: >-
           Export WHLAB_ES_HMAC_SECRET, WHLAB_ES_IRM_TOKEN, WHLAB_SB_LISTEN_CONNECTION_STRING
-          and WHLAB_PROJECT_URL, see env.example.
+          and WHLAB_PROJECT_URL, see env.example. Set whlab_project_revision to a tag or commit (never a branch
+          name) and eda_de_pin to the decision environment version tag or sha256 digest (never latest).
         quiet: true
       no_log: true
 
@@ -238,7 +292,7 @@
         name: "{{ eda_project_name }}"
         organization_name: "{{ whlab_org }}"
         url: "{{ eda_project_url }}"
-        scm_branch: "{{ eda_project_branch }}"
+        scm_branch: "{{ whlab_project_revision }}"
         credential: "{{ 'whlab-scm' if scm_token | length > 0 else omit }}"
         wait: true
       register: whlab_eda_project
@@ -273,7 +327,7 @@
         rulebook_name: servicebus.yml
         decision_environment_name: "{{ eda_de_name }}"
         eda_credentials: [whlab-sb-listen, whlab-aap]
-        extra_vars: "sb_queue_name: {{ eda_sb_queue_name }}"
+        extra_vars: "{{ {'sb_queue_name': eda_sb_queue_name} | combine(whlab_policy_vars) | to_nice_yaml }}"
         log_level: "{{ eda_activation_log_level }}"
         restart_policy: "{{ eda_activation_restart_policy }}"
         restart_on_project_update: true
@@ -291,6 +345,7 @@
         event_streams:
           - event_stream: "{{ eda_es_alerting_name }}"
             source_name: alerting_stream
+        extra_vars: "{{ whlab_policy_vars | to_nice_yaml }}"
         log_level: "{{ eda_activation_log_level }}"
         restart_policy: "{{ eda_activation_restart_policy }}"
         restart_on_project_update: true
@@ -308,6 +363,7 @@
         event_streams:
           - event_stream: "{{ eda_es_irm_name }}"
             source_name: irm_stream
+        extra_vars: "{{ whlab_policy_vars | to_nice_yaml }}"
         log_level: "{{ eda_activation_log_level }}"
         restart_policy: "{{ eda_activation_restart_policy }}"
         restart_on_project_update: true

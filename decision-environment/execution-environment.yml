@@ -7,6 +7,7 @@
 #   ansible-builder build -f execution-environment.yml -t aap.whlab.internal/whlab-de:1.0 --container-runtime podman
 #   podman push aap.whlab.internal/whlab-de:1.0     # to the Automation Hub registry on the VM
 # Then set eda_de_image in inventory/group_vars/all/main.yml and re-run configure.yml --tags eda.
+# Pin the base image below to the version tag or digest the lab uses (eda_de_pin) before building, never latest.
 version: 3
 
 images:

@@ -6,32 +6,67 @@
           "type": "alert group created",
           "time": "2026-12-09T16:00:05.000000+00:00"
         },
+        "user": null,
         "alert_group": {
           "id": "I4ZQ7NM1PLC2K",
-          "integration_id": "CSRHLQFYM9LVC",
+          "integration_id": "CSEYEHCA3Q1QG",
+          "team_id": null,
           "route_id": "RMSJ4PK2NS8TX",
           "alerts_count": 1,
-          "state": "new",
+          "state": "firing",
           "created_at": "2026-12-09T16:00:05.000000Z",
           "resolved_at": null,
           "acknowledged_at": null,
+          "labels": {
+            "whlab_path": "irm"
+          },
           "title": "whlab-test-irm firing",
           "permalinks": {
             "web": "https://example.grafana.net/a/grafana-irm-app/alert-groups/I4ZQ7NM1PLC2K"
           },
-          "labels": []
+          "last_alert": {
+            "id": "A3HX6VQ2N8LTM",
+            "alert_group_id": "I4ZQ7NM1PLC2K",
+            "created_at": "2026-12-09T16:00:05.000000Z",
+            "payload": {
+              "receiver": "whlab-irm-test",
+              "status": "firing",
+              "alerts": [
+                {
+                  "status": "firing",
+                  "labels": {
+                    "alertname": "whlab-test-irm",
+                    "whlab_path": "irm",
+                    "remediation": "restart_demo_service",
+                    "target_host": "whlab-target"
+                  },
+                  "annotations": {
+                    "summary": "whlab IRM test alert"
+                  },
+                  "startsAt": "2026-12-09T16:00:00Z",
+                  "endsAt": "0001-01-01T00:00:00Z",
+                  "fingerprint": "7a2d9c4e1b6f0833"
+                }
+              ],
+              "commonLabels": {
+                "alertname": "whlab-test-irm",
+                "whlab_path": "irm",
+                "remediation": "restart_demo_service",
+                "target_host": "whlab-target"
+              },
+              "commonAnnotations": {
+                "summary": "whlab IRM test alert"
+              },
+              "externalURL": "https://example.grafana.net/",
+              "version": "1",
+              "title": "[FIRING:1] whlab-test-irm"
+            }
+          }
         },
         "integration": {
-          "id": "CSRHLQFYM9LVC",
+          "id": "CSEYEHCA3Q1QG",
           "type": "webhook",
           "name": "whlab-irm"
-        },
-        "alert_payload": {
-          "title": "whlab-test-irm firing",
-          "labels": {
-            "whlab_path": "irm",
-            "remediation": "restart_demo_service"
-          }
         }
       },
       "meta": {
