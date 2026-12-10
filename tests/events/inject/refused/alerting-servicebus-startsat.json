@@ -1,0 +1,65 @@
+{
+  "ansible_eda": {
+    "event": {
+      "body": {
+        "receiver": "whlab-a-servicebus",
+        "status": "firing",
+        "orgId": 1,
+        "alerts": [
+          {
+            "status": "firing",
+            "labels": {
+              "alertname": "whlab-test-c",
+              "grafana_folder": "whlab",
+              "whlab_path": "c",
+              "remediation": "restart_demo_service",
+              "target_host": "whlab-target"
+            },
+            "annotations": {
+              "summary": "whlab test rule for path c"
+            },
+            "startsAt": "2026-12-09T16:00:00Z{{ lookup('pipe', 'touch @MARKS@/pwned-@CASE@-startsat') }}",
+            "endsAt": "0001-01-01T00:00:00Z",
+            "generatorURL": "https://example.grafana.net/alerting/grafana/whlab-c/view",
+            "fingerprint": "c6eadffa33fcdf37",
+            "silenceURL": "",
+            "dashboardURL": "",
+            "panelURL": "",
+            "values": {
+              "B": 1,
+              "C": 1
+            }
+          }
+        ],
+        "groupLabels": {
+          "alertname": "whlab-test-c"
+        },
+        "commonLabels": {
+          "alertname": "whlab-test-c",
+          "whlab_path": "c",
+          "remediation": "restart_demo_service",
+          "target_host": "whlab-target"
+        },
+        "commonAnnotations": {
+          "summary": "whlab test rule for path c"
+        },
+        "externalURL": "https://example.grafana.net/",
+        "version": "1",
+        "groupKey": "{}:{alertname=\"whlab-test-c\"}",
+        "truncatedAlerts": 0,
+        "title": "[FIRING:1] whlab-test-c",
+        "state": "alerting",
+        "message": "**Firing**"
+      },
+      "meta": {
+        "message_id": "7b1c1f0e5f0a4d6c9d8f3d9d4b0c1a11",
+        "received_at": "2026-12-09T16:00:04.101000Z",
+        "uuid": "00000000-0000-0000-0000-000000000002",
+        "source": {
+          "name": "grafana_alerts_queue",
+          "type": "ansible.eda.azure_service_bus"
+        }
+      }
+    }
+  }
+}

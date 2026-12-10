@@ -148,16 +148,23 @@ after queuing the event, before any rule runs.
     same alert give two lines (the `logged=` microseconds keep identical lines apart). Each authorised alert in a notification
     gets exactly one line, with the original fields first (`... action=<x> service=... active_since="..."`) and then
     `episode=`, `job=` (the controller job id, `replay` on a command line), `logged=` and, for `refuse`, `reclaim-stale` and a dry-run
-    takeover, `reason=`. The alert name has line breaks and quotes removed before it is written.
+    takeover, `reason=`. The alert name has line breaks and quotes removed and `{`, `}` and `%` replaced by `_` before it is written.
   - Actions: `restart`, `reclaim-stale`, `skip-recovered`, `skip-duplicate`, `refuse` (`dry-run` on a command-line replay).
     Markers older than `whlab_marker_retention_hours` (24) are deleted. Dry runs write to `<state dir>/dry-run/`. `-e whlab_force=true`
     overrides a done marker, on a replay only. One restart per job even when a notification groups several alerts.
+- **Event data is data, never template.** The alert name or title, annotations and episode time come from outside the lab.
+  `remediate.yml` reads the event through the `whlab_event` lookup (`playbooks/lookup_plugins/whlab_event.py`), which returns it from the
+  run's extra variables with every string marked unsafe, and it never refers to `ansible_eda` from Jinja. The free text kept in a record
+  (name, starts_at) has `{`, `}` and `%` replaced by `_`, and an episode time that holds a template is refused as
+  `invalid-episode-time`. `just test` replays events under `tests/events/inject/` that would create a file if an expression ran. On
+  the controller, `ALLOW_JINJA_IN_EXTRA_VARS` must stay at `template` (the default) or `never`, never `always`: the playbook does not
+  rely on it, but `always` removes a second layer of protection.
 - **IRM alert group fingerprint is `irm-<alert_group.id>`.** IRM has no Grafana fingerprint.
 - **Service user `whlab-svc` has the JobTemplate Execute role on `whlab-remediate`, and nothing else** (that role includes
   view). It is not an organisation admin, and `configure.yml` removes the Organization Admin assignment earlier runs gave it.
   Username/password go in the EDA AAP credential; a token would need a non-idempotent create on every run. The activation
   containers reach the gateway as `https://aap.whlab.internal` (podman copies the VM's `/etc/hosts` into containers).
-- **Both projects are pinned.** `whlab_project_revision` (a tag or commit, default `v1.0.7`) is the branch of the Controller
+- **Both projects are pinned.** `whlab_project_revision` (a tag or commit, default `v1.0.8`) is the branch of the Controller
   project and of the EDA project; `configure.yml` refuses `main`, `master` or `HEAD`. The Controller project does not update on
   launch and does not allow a branch override. To ship a change: push, tag, change the variable, run
   `just configure --tags controller,eda`.

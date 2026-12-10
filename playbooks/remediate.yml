@@ -1,6 +1,6 @@
 ---
 # Run by the controller job template whlab-remediate. EDA hands the matching event in as
-# ansible_eda.event, in one of three shapes:
+# ansible_eda.event, in one of three shapes (the playbook reads it only through the whlab_event lookup, as unsafe data):
 #   Service Bus      event.body            = the Grafana alerting webhook JSON (or the IRM event object)
 #   Event stream     event.payload         = the Grafana alerting webhook JSON
 #   IRM stream       event.payload         = the IRM outgoing webhook JSON (alert_group.*)
@@ -98,7 +98,7 @@
       ansible.builtin.assert:
         that:
           - whlab_source in whlab_known_sources
-          - ansible_eda is defined
+          - "'ansible_eda' in query('whlab_extra_vars')"
         fail_msg: >-
           The job template accepts only whlab_source (one of {{ whlab_known_sources | join(', ') }}) and the event
           from EDA.
@@ -119,9 +119,14 @@
       ansible.builtin.set_fact:
         whlab_parsed: "{{ whlab_items_json | from_json }}"
       vars:
-        whlab_event: "{{ ansible_eda.event | default({}) }}"
+        # The event is read through a lookup that marks every string in it unsafe, so nothing in it is ever templated (see
+        # playbooks/lookup_plugins/whlab_event.py). Never read ansible_eda from Jinja anywhere in this playbook.
+        whlab_event: "{{ query('whlab_event') | first }}"
         whlab_body: "{{ whlab_event.body if whlab_event.body is defined else (whlab_event.payload | default({})) }}"
         whlab_received_at: "{{ whlab_event.meta.received_at | default(whlab_now, true) }}"
+        # Free text from the event kept in a record (name, starts_at) has { } and % replaced by _, so nothing derived from the event can carry
+        # a template delimiter into a later task. The other fields are cut down to a safe character set or are values already checked against
+        # the allowlists (target, action). The episode time is judged before that, on the original text, so a templated time is refused.
         # The age limit is read as text and accepted only as digits from start to the absolute end of the string (an integer or a
         # string of digits, in seconds; a trailing newline, as a YAML literal block gives, is refused), so a YAML true or false is
         # never coerced to 1 or 0: anything else gives maxage 0, which refuses with no-valid-age-limit.
@@ -159,7 +164,7 @@
               {%- endif -%}
               {%- set episode = gid ~ '_' ~ ep -%}
               {%- set rec = {
-                    'name': g.title | default('irm alert group') | string | regex_replace('[\r\n"]+', ' '),
+                    'name': g.title | default('irm alert group') | string | regex_replace('[\r\n"]+', ' ') | regex_replace('[{}%]', '_'),
                     'fingerprint': 'irm-' ~ (gid | regex_replace('[^A-Za-z0-9_.-]', '_')),
                     'path': 'irm',
                     'received': whlab_received_at | string | regex_replace('[^A-Za-z0-9_.:+-]', '_'),
@@ -167,7 +172,7 @@
                     'action': lab.remediation,
                     'episode': episode | regex_replace('[^A-Za-z0-9_.:+-]', '_'),
                     'key': (lab.target_host ~ '__' ~ lab.remediation ~ '__' ~ episode) | regex_replace('[^A-Za-z0-9_.-]', '_'),
-                    'starts_at': ep,
+                    'starts_at': ep | regex_replace('[{}%]', '_'),
                     'reason': reason} -%}
               {%- set _ = (refused if reason != '' else out).append(rec) -%}
             {%- endif -%}
@@ -195,7 +200,7 @@
                   {%- set reason = 'episode-too-old' -%}
                 {%- endif -%}
                 {%- set rec = {
-                      'name': a.labels.alertname | default('unknown') | string | regex_replace('[\r\n"]+', ' '),
+                      'name': a.labels.alertname | default('unknown') | string | regex_replace('[\r\n"]+', ' ') | regex_replace('[{}%]', '_'),
                       'fingerprint': a.fingerprint | default('none') | string | regex_replace('[^A-Za-z0-9_.-]', '_'),
                       'path': a.labels.whlab_path | default('unknown') | string | regex_replace('[^A-Za-z0-9_.-]', '_'),
                       'received': whlab_received_at | string | regex_replace('[^A-Za-z0-9_.:+-]', '_'),
@@ -203,7 +208,7 @@
                       'action': a.labels.remediation,
                       'episode': ep | regex_replace('[^A-Za-z0-9_.:+-]', '_'),
                       'key': (a.labels.target_host ~ '__' ~ a.labels.remediation ~ '__' ~ ep) | regex_replace('[^A-Za-z0-9_.-]', '_'),
-                      'starts_at': ep,
+                      'starts_at': ep | regex_replace('[{}%]', '_'),
                       'reason': reason} -%}
                 {%- set _ = (refused if reason != '' else out).append(rec) -%}
               {%- endif -%}

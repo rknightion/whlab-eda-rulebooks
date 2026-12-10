@@ -34,6 +34,8 @@ lint:
 # log action=refuse reason=no-valid-age-limit for both senders (a limit that is a YAML literal block holding 3600, which is the string '3600' plus a newline, is refused too; explicit integer and digit-string limits are the controls),
 # and events under tests/events/refused-launch/
 # (an extra variable outside the event contract) must fail the job with "remediate: refused extra var <name>" before any log or state
+# Events under tests/events/inject/ carry Jinja lookups in the alert name or title, an annotation and the episode time: none may run (no marker
+# file appears), a handled one keeps an inert name and a templated episode time is refused as invalid-episode-time.
 [group('check')]
 test:
     #!/usr/bin/env bash
@@ -166,6 +168,29 @@ test:
     echo "== the other names the controller injects are not refused (awx_job_id itself is in the controller-mode cases above)"
     ansible-playbook playbooks/remediate.yml -i whlab-target, -c local $safe -e whlab_replay_now=$now -e "$ids" -e @tests/events/alerting-firing-eventstream.json \
       -e '{"awx_job_launch_type": "manual", "tower_job_launch_type": "manual", "awx_user_name": "eda", "tower_inventory_id": 1, "awx_execution_node": "n", "whlab_source": "eventstream-alerting"}' >"$tmp/injected.out" 2>&1 || { echo "FAIL: a controller-injected name was refused"; cat "$tmp/injected.out"; exit 1; }
+    echo "== event data is data: template expressions in event fields are never evaluated, in either sender"
+    # Each file under tests/events/inject/ keeps target_host and remediation valid, so the event passes the allowlist, and puts a Jinja
+    # lookup that would touch a marker file in a field of the event (the alert name or title, an annotation, the episode time). If any
+    # marker exists afterwards, an expression in the event was run. handled/: the alert is still handled (one dry-run line) and its name is
+    # kept as inert text. refused/: a templated episode time is not a valid time, so it is refused as invalid-episode-time.
+    marks="$tmp/marks"; mkdir -p "$marks" "$tmp/inject-events"
+    for f in tests/events/inject/handled/*.json tests/events/inject/refused/*.json; do
+      case_name="$(basename "$f" .json)"; n="inject-$case_name"
+      sed -e "s#@MARKS@#$marks#g" -e "s#@CASE@#$case_name#g" "$f" >"$tmp/inject-events/$case_name.json"
+      echo "== $f"
+      replay "$tmp/inject-events/$case_name.json" "$tmp/$n" >"$tmp/$n.out" 2>&1 || { echo "FAIL: replay of $f"; cat "$tmp/$n.out"; exit 1; }
+      ! ls "$marks"/pwned-"$case_name"-* >/dev/null 2>&1 || { echo "FAIL: $f ran a template expression from the event, marker files:"; ls "$marks"; exit 1; }
+      ! grep -Eq '\{\{|\{%' "$tmp/$n/log/remediations.log" || { echo "FAIL: $f left template delimiters in the log"; cat "$tmp/$n/log/remediations.log"; exit 1; }
+      case "$f" in
+        */inject/handled/*)
+          test "$(lines 'action=dry-run ' "$n")" -eq 1 || { echo "FAIL: $f was not handled once"; cat "$tmp/$n/log/remediations.log"; exit 1; }
+          ! grep -q 'action=refuse ' "$tmp/$n/log/remediations.log" || { echo "FAIL: $f was refused"; exit 1; } ;;
+        *)
+          test "$(lines 'action=refuse .*reason=invalid-episode-time' "$n")" -eq 1 || { echo "FAIL: $f was not refused as invalid-episode-time"; cat "$tmp/$n/log/remediations.log"; exit 1; }
+          ! grep -q 'action=dry-run ' "$tmp/$n/log/remediations.log" || { echo "FAIL: $f was authorised"; exit 1; } ;;
+      esac
+    done
+    test -z "$(ls "$marks")" || { echo "FAIL: a template expression from an event was run, marker files:"; ls "$marks"; exit 1; }
 
 # Everything that needs only the toolchain
 [group('check')]
