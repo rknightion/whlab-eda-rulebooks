@@ -355,11 +355,13 @@
       register: whlab_restarted
       when: not whlab_is_dry_run | bool and (whlab_plan | selectattr('verb', 'in', ['restart', 'reclaim-stale']) | list | length > 0)
 
+    # Read on every logging run, skip-duplicate only included: each log line carries the unit's own start time so the
+    # target, not the job, shows whether this job restarted it.
     - name: Read the demo unit after the work
       ansible.builtin.systemd_service:
         name: whlab-demo.service
       register: whlab_after
-      when: not whlab_is_dry_run | bool and (whlab_new_items | length + whlab_stale_items | length) > 0
+      when: not whlab_is_dry_run | bool and whlab_plan | default([]) | length > 0
 
     - name: Check the demo unit is running after the restart
       ansible.builtin.assert:
