@@ -71,7 +71,9 @@ test:
     grep -q 'action=refuse .*reason=episode-too-old' "$tmp/old/log/remediations.log" || { echo "FAIL: an old episode was not refused"; exit 1; }
     echo "== a stale pending marker is taken over, a fresh one is a duplicate"
     mkdir -p "$tmp/stale/state/dry-run/handled" "$tmp/fresh/state/dry-run/handled"
-    touch -t 202612091500 "$tmp/stale/state/dry-run/handled/$key.pending"
+    # 10 minutes old by the wall clock: past the 120 s stale limit, inside the 24 h retention (a fixed date ages out of the retention)
+    touch "$tmp/stale/state/dry-run/handled/$key.pending"
+    python3 -c 'import os, sys, time; t = time.time() - 600; os.utime(sys.argv[1], (t, t))' "$tmp/stale/state/dry-run/handled/$key.pending"
     touch "$tmp/fresh/state/dry-run/handled/$key.pending"
     replay tests/events/alerting-firing-eventstream.json "$tmp/stale" >/dev/null
     replay tests/events/alerting-firing-eventstream.json "$tmp/fresh" >/dev/null
