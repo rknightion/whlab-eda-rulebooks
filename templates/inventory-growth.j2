@@ -45,3 +45,7 @@ hub_seed_collections={{ aap_hub_seed_collections | bool | lower }}
 eda_admin_password={{ aap_admin_password }}
 eda_pg_host={{ aap_fqdn }}
 eda_pg_password={{ aap_db_password }}
+{% if aap_custom_ca_cert | length > 0 %}
+
+custom_ca_cert={{ aap_custom_ca_cert }}
+{% endif %}

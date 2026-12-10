@@ -1,0 +1,71 @@
+{
+  "ansible_user": "root",
+  "ansible_eda": {
+    "event": {
+      "payload": {
+        "receiver": "whlab-c-agw",
+        "status": "firing",
+        "orgId": 1,
+        "alerts": [
+          {
+            "status": "firing",
+            "labels": {
+              "alertname": "whlab-test-c",
+              "grafana_folder": "whlab",
+              "whlab_path": "c",
+              "remediation": "restart_demo_service",
+              "target_host": "whlab-target"
+            },
+            "annotations": {
+              "summary": "whlab test rule for path c"
+            },
+            "startsAt": "2026-12-09T16:00:00Z",
+            "endsAt": "0001-01-01T00:00:00Z",
+            "generatorURL": "https://example.grafana.net/alerting/grafana/whlab-c/view",
+            "fingerprint": "c6eadffa33fcdf37",
+            "silenceURL": "",
+            "dashboardURL": "",
+            "panelURL": "",
+            "values": {
+              "B": 1,
+              "C": 1
+            }
+          }
+        ],
+        "groupLabels": {
+          "alertname": "whlab-test-c"
+        },
+        "commonLabels": {
+          "alertname": "whlab-test-c",
+          "whlab_path": "c",
+          "remediation": "restart_demo_service",
+          "target_host": "whlab-target"
+        },
+        "commonAnnotations": {
+          "summary": "whlab test rule for path c"
+        },
+        "externalURL": "https://example.grafana.net/",
+        "version": "1",
+        "groupKey": "{}:{alertname=\"whlab-test-c\"}",
+        "truncatedAlerts": 0,
+        "title": "[FIRING:1] whlab-test-c",
+        "state": "alerting",
+        "message": "**Firing**"
+      },
+      "meta": {
+        "endpoint": "/eda-event-streams/api/eda/v1/external_event_stream/a03d9f9c-1138-4112-a731-826be796f9e8/post/",
+        "eda_event_stream_name": "whlab-es-alerting",
+        "headers": {
+          "User-Agent": "Grafana",
+          "Content-Type": "application/json"
+        },
+        "received_at": "2026-12-09T16:00:03.512000Z",
+        "uuid": "00000000-0000-0000-0000-000000000001",
+        "source": {
+          "name": "alerting_stream",
+          "type": "eda.builtin.pg_listener"
+        }
+      }
+    }
+  }
+}

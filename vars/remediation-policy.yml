@@ -4,6 +4,9 @@
 #   - playbooks/remediate.yml loads it from the project and re-checks it before it touches the target,
 #   - the dry-run replay in the justfile uses it as it is.
 # It ships with the pinned project revision, so a change here goes through review like any other change.
+# The allowed IRM integration ids are not here: they differ per deployment and come from the inventory
+# (whlab_irm_integration_ids, see inventory/group_vars/all/main.yml). configure.yml passes them to the activations
+# as extra vars and to the playbook as a variable of the controller inventory host. An empty list allows no IRM alert group.
 
 # The remediation label (labels.remediation on the Grafana alert) must be one of these.
 whlab_allowed_actions:
@@ -13,7 +16,9 @@ whlab_allowed_actions:
 whlab_allowed_targets:
   - whlab-target
 
-# IRM only: the integration that may start a job (alert_group.integration_id). Lab value: the whlab-irm
-# integration on the robk stack. An alert group from any other integration is ignored.
-whlab_irm_integration_ids:
-  - CSEYEHCA3Q1QG
+# The oldest an alert may be, per action, in seconds from its episode start (Grafana startsAt, IRM created_at) to now.
+# An older one is refused and logged (action=refuse). An action missing here is refused: no entry means no age is
+# accepted. Keep every value below whlab_marker_retention_hours (24 h), because a done marker that has been deleted
+# no longer stops a replay of the same body.
+whlab_action_max_age_seconds:
+  restart_demo_service: 3600

@@ -10,8 +10,9 @@
 #
 # Authorisation: the rule launches the job template only for an alert group from an allowed integration
 # whose alert carries an approved remediation label on an allowed target. The lists come from
-# vars/remediation-policy.yml through the activation extra vars (vars.whlab_irm_integration_ids,
-# vars.whlab_allowed_actions, vars.whlab_allowed_targets); anything else matches no rule.
+# vars/remediation-policy.yml and the inventory variable whlab_irm_integration_ids, both passed by configure.yml
+# through the activation extra vars (vars.whlab_irm_integration_ids, vars.whlab_allowed_actions,
+# vars.whlab_allowed_targets); anything else matches no rule.
 - name: whlab Grafana IRM alert groups from the IRM event stream
   hosts: all
   sources:
@@ -36,8 +37,14 @@
             extra_vars:
               whlab_source: eventstream-irm
 
+    # Logs only what is needed to reconcile the event (route, episode key, status, alert name), never the payload:
+    # IRM forwards the whole alert group, and its free text stays out of the activation log.
     - name: Resolved alert group is logged only
       condition: event.payload.alert_group.state == "resolved"
       action:
-        print_event:
-          pretty: true
+        debug:
+          msg: >-
+            resolved route={{ event.payload.alert_group.labels.whlab_path | default('irm') }}
+            episode={{ event.payload.alert_group.id | default('unknown') }}_{{ event.payload.alert_group.created_at | default('unknown') }}
+            status={{ event.payload.alert_group.state }}
+            alert={{ (((event.payload.alert_group.last_alert | default({})).payload | default({})).commonLabels | default({})).alertname | default('unknown') }}

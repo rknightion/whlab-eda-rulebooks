@@ -20,7 +20,7 @@
 #   sb_queue_name               from the activation extra vars (grafana-alerts)
 #   whlab_allowed_actions       from vars/remediation-policy.yml via the activation extra vars
 #   whlab_allowed_targets       same
-#   whlab_irm_integration_ids   same
+#   whlab_irm_integration_ids   from the inventory (configure.yml), not from the policy file
 - name: whlab Grafana alerts from Azure Service Bus
   hosts: all
   sources:
@@ -43,11 +43,18 @@
             extra_vars:
               whlab_source: servicebus
 
+    # Logs only what is needed to reconcile the event (route, episode key, status, alert name), never the body.
     - name: Resolved notification is logged only
       condition: event.body.status == "resolved"
       action:
-        print_event:
-          pretty: true
+        debug:
+          msg: >-
+            resolved route={{ event.body.commonLabels.whlab_path | default('unknown') }}
+            episode={{ event.body.commonLabels.target_host | default('unknown') }}__{{
+            event.body.commonLabels.remediation | default('unknown') }}__{{
+            (event.body.alerts | default([{}]) | first).startsAt | default('unknown') }}
+            status={{ event.body.status }}
+            alert={{ event.body.commonLabels.alertname | default('unknown') }}
 
     # IRM outgoing webhook (whlab-irm-a, path A, or whole-payload forwarding) lands on the same queue.
     # Its body is the IRM event object: event.type "alert group created" plus alert_group.* (see
@@ -74,5 +81,9 @@
     - name: Resolved IRM alert group is logged only
       condition: event.body.alert_group.state == "resolved"
       action:
-        print_event:
-          pretty: true
+        debug:
+          msg: >-
+            resolved route={{ event.body.alert_group.labels.whlab_path | default('irm') }}
+            episode={{ event.body.alert_group.id | default('unknown') }}_{{ event.body.alert_group.created_at | default('unknown') }}
+            status={{ event.body.alert_group.state }}
+            alert={{ (((event.body.alert_group.last_alert | default({})).payload | default({})).commonLabels | default({})).alertname | default('unknown') }}

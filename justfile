@@ -28,25 +28,61 @@ lint:
     uvx ansible-lint
 
 # Syntax-check every playbook, replay every sample event through remediate.yml in dry-run mode, then check the outcome:
-# events under tests/events/reject/ (wrong integration, missing label, unknown target, unapproved action) must start nothing
+# events under tests/events/reject/ (wrong integration, missing label, unknown target, unapproved action) must start nothing,
+# events under tests/events/refuse/ (no valid episode time) must log action=refuse, an old episode and a stale or fresh
+# pending marker must give refuse, reclaim-stale and skip-duplicate, and events under tests/events/refused-launch/
+# (an extra variable outside the event contract) must fail the job with "remediate: refused extra var <name>" before any log or state
 [group('check')]
 test:
+    #!/usr/bin/env bash
+    set -euo pipefail
     for p in install configure check-de verify remediate; do ansible-playbook --syntax-check -i inventory/hosts.example.yml playbooks/$p.yml; done
-    tmp="$(mktemp -d)"; \
+    now=2026-12-09T16:30:00Z
+    ids='{"whlab_irm_integration_ids": ["CEXAMPLEINTEG1"]}'
+    key=whlab-target__restart_demo_service__2026-12-09T16_00_00Z
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
+    # replay <event> <dir> [clock]: dry run against the temp log and state directories <dir>/log and <dir>/state
     replay() { ansible-playbook playbooks/remediate.yml -i whlab-target, -c local \
-      -e whlab_become=false -e whlab_dry_run=true \
-      -e "whlab_log_dir=$tmp/log" -e "whlab_state_dir=$tmp/state" -e "@$1"; }; \
-    for f in tests/events/*.json tests/events/reject/*.json; do echo "== $f"; replay "$f"; done; \
-    echo "== replay of a delivered event, must be logged as skip-duplicate and restart nothing"; \
-    replay tests/events/alerting-firing-servicebus.json | tee "$tmp/dup.out"; \
-    cat "$tmp/log/remediations.log"; \
-    grep -q "logging skip-duplicate" "$tmp/dup.out" || { echo "FAIL: duplicate was not skipped"; exit 1; }; \
-    test "$(grep -c "action=dry-run " "$tmp/log/remediations.log")" -eq 3 || { echo "FAIL: expected 3 handled lines (2 episodes of one alert, 1 IRM alert group)"; exit 1; }; \
-    test "$(grep -c "action=skip-duplicate " "$tmp/log/remediations.log")" -ge 1 || { echo "FAIL: a duplicate delivery must log action=skip-duplicate"; exit 1; }; \
-    test "$(grep "fingerprint=c6eadffa33fcdf37 " "$tmp/log/remediations.log" | grep -c "action=dry-run ")" -eq 2 || { echo "FAIL: two firing episodes must each be handled once"; exit 1; }; \
-    ! grep -qi reject "$tmp/log/remediations.log" || { echo "FAIL: an unauthorised event started a remediation"; exit 1; }; \
-    test -d "$tmp/state/dry-run/handled" && ! test -e "$tmp/state/handled" || { echo "FAIL: dry-run state leaked into the real state dir"; exit 1; }; \
-    rm -rf "$tmp"
+      -e whlab_become=false -e whlab_dry_run=true -e "whlab_replay_now=${3:-$now}" -e "$ids" \
+      -e "whlab_log_dir=$2/log" -e "whlab_state_dir=$2/state" -e "@$1"; }
+    lines() { grep -c "$1" "$tmp/$2/log/remediations.log" || true; }
+    for f in tests/events/*.json tests/events/reject/*.json; do echo "== $f"; replay "$f" "$tmp/all"; done
+    echo "== replay of a delivered event, must be logged as skip-duplicate and restart nothing"
+    replay tests/events/alerting-firing-servicebus.json "$tmp/all" | tee "$tmp/dup.out"
+    cat "$tmp/all/log/remediations.log"
+    grep -q "logging skip-duplicate" "$tmp/dup.out" || { echo "FAIL: duplicate was not skipped"; exit 1; }
+    test "$(lines 'action=dry-run ' all)" -eq 3 || { echo "FAIL: expected 3 handled lines (2 episodes of one alert, 1 IRM alert group)"; exit 1; }
+    test "$(lines 'action=skip-duplicate ' all)" -ge 1 || { echo "FAIL: a duplicate delivery must log action=skip-duplicate"; exit 1; }
+    test "$(grep 'fingerprint=c6eadffa33fcdf37 ' "$tmp/all/log/remediations.log" | grep -c 'action=dry-run ')" -eq 2 || { echo "FAIL: two firing episodes must each be handled once"; exit 1; }
+    ! grep -Eq 'action=refuse|reject' "$tmp/all/log/remediations.log" || { echo "FAIL: an unauthorised event started or was refused wrongly"; exit 1; }
+    test -d "$tmp/all/state/dry-run/handled" && ! test -e "$tmp/all/state/handled" || { echo "FAIL: dry-run state leaked into the real state dir"; exit 1; }
+    echo "== the same delivery twice appends two lines, the second never replaces the first"
+    replay tests/events/alerting-firing-servicebus.json "$tmp/all" >/dev/null
+    test "$(lines 'action=skip-duplicate ' all)" -ge 2 || { echo "FAIL: a repeated skip-duplicate replaced an earlier line"; exit 1; }
+    for f in tests/events/refuse/*.json; do
+      echo "== $f must log action=refuse and leave no marker"
+      n="refuse-$(basename "$f" .json)"; replay "$f" "$tmp/$n" >/dev/null
+      test "$(lines 'action=refuse ' "$n")" -eq 1 || { echo "FAIL: $f was not refused"; exit 1; }
+      ! ls "$tmp/$n/state/dry-run/handled/"* >/dev/null 2>&1 || { echo "FAIL: a refused alert left a marker"; exit 1; }
+    done
+    echo "== an episode older than the action limit is refused"
+    replay tests/events/alerting-firing-eventstream.json "$tmp/old" 2026-12-09T18:00:00Z >/dev/null
+    grep -q 'action=refuse .*reason=episode-too-old' "$tmp/old/log/remediations.log" || { echo "FAIL: an old episode was not refused"; exit 1; }
+    echo "== a stale pending marker is taken over, a fresh one is a duplicate"
+    mkdir -p "$tmp/stale/state/dry-run/handled" "$tmp/fresh/state/dry-run/handled"
+    touch -t 202612091500 "$tmp/stale/state/dry-run/handled/$key.pending"
+    touch "$tmp/fresh/state/dry-run/handled/$key.pending"
+    replay tests/events/alerting-firing-eventstream.json "$tmp/stale" >/dev/null
+    replay tests/events/alerting-firing-eventstream.json "$tmp/fresh" >/dev/null
+    grep -q 'action=dry-run .*reason=stale-pending' "$tmp/stale/log/remediations.log" || { echo "FAIL: a stale pending marker was not taken over"; exit 1; }
+    grep -q 'action=skip-duplicate ' "$tmp/fresh/log/remediations.log" || { echo "FAIL: a fresh pending marker was not a duplicate"; exit 1; }
+    echo "== an extra variable outside the event contract fails the job before any log or state"
+    if replay tests/events/refused-launch/extra-var.json "$tmp/launch" >"$tmp/launch.out" 2>&1; then echo "FAIL: an extra variable was accepted"; exit 1; fi
+    grep -q "remediate: refused extra var ansible_user" "$tmp/launch.out" || { echo "FAIL: wrong refusal message"; exit 1; }
+    if ansible-playbook playbooks/remediate.yml -i whlab-target, -c local -e "@tests/events/refused-launch/controller-test-setting.json" >"$tmp/ctl.out" 2>&1; then echo "FAIL: a test setting was accepted under the controller"; exit 1; fi
+    grep -q "remediate: refused extra var whlab_dry_run" "$tmp/ctl.out" || { echo "FAIL: wrong refusal message under the controller"; exit 1; }
+    ! test -e "$tmp/launch/log" || { echo "FAIL: a refused launch wrote a log"; exit 1; }
 
 # Everything that needs only the toolchain
 [group('check')]
