@@ -88,7 +88,7 @@ controller_project_url: "{{ eda_project_url }}"
 # Both projects are pinned to one reviewed revision of that repository: a tag or a commit, never a branch, and the
 # controller project does not update on launch. To ship a change, push it, tag it, set the tag here and run
 # configure.yml (tags controller and eda). The tag below must exist in the repository before configure.yml runs.
-whlab_project_revision: v1.0.4
+whlab_project_revision: v1.0.5
 
 # ---- EDA objects -----------------------------------------------------------------------
 eda_project_name: whlab-rulebooks
