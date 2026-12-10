@@ -11,7 +11,8 @@
 #   2. Read the event and keep only what is authorised: approved remediation label, target in the allowlist and,
 #      for IRM, an allowed integration (the lists in vars/remediation-policy.yml and the inventory variable
 #      whlab_irm_integration_ids). An authorised alert without a valid episode time, whose action has no valid age limit (missing, not a number,
-#      zero or negative in whlab_action_max_age_seconds), or older than that limit, is refused and logged. Anything else yields no work.
+#      zero, negative or a Boolean in whlab_action_max_age_seconds; the supported format is a positive integer number of
+#      seconds, an integer or a string of digits), or older than that limit, is refused and logged. Anything else yields no work.
 #   3. Look up the markers, then read the demo unit (installed by install.yml, never here), then claim the episode.
 #   4. Restart, check the unit is running, log, mark done.
 #
@@ -31,7 +32,7 @@
 #                    (lab only), was also started at or after the alert began; no restart
 #   skip-duplicate   the same target, action and episode is already done, or is being done by another job; markers untouched
 #   refuse           authorised alert with no valid episode time, whose action has no valid age limit (missing, not a
-#                    number, zero or negative: reason=no-valid-age-limit, checked before any age comparison), or outside
+#                    number, a Boolean, zero or negative: reason=no-valid-age-limit, checked before any age comparison), or outside
 #                    the age limit; reason= says which
 # (action=dry-run on a command-line replay). Parallel alerts from one episode log one restart and the rest as
 # skip-duplicate, and never vanish silently.
@@ -121,6 +122,8 @@
         whlab_event: "{{ ansible_eda.event | default({}) }}"
         whlab_body: "{{ whlab_event.body if whlab_event.body is defined else (whlab_event.payload | default({})) }}"
         whlab_received_at: "{{ whlab_event.meta.received_at | default(whlab_now, true) }}"
+        # The age limit is read as text and accepted only as digits (an integer or a string of digits, in seconds), so a YAML
+        # true or false is never coerced to 1 or 0: anything else gives maxage 0, which refuses with no-valid-age-limit.
         whlab_items_json: |-
           {%- set out = [] -%}
           {%- set refused = [] -%}
@@ -137,7 +140,8 @@
               {%- set ep = g.created_at | default('') | string -%}
               {%- set s = ep | whlab_epoch -%}
               {%- set age = (whlab_now_epoch | int) - s -%}
-              {%- set maxage = (whlab_action_max_age_seconds | default({}))[lab.remediation] | default(0, true) | int(0) -%}
+              {%- set rawmax = (whlab_action_max_age_seconds | default({}))[lab.remediation] | default(0, true) | string -%}
+              {%- set maxage = (rawmax | int(0)) if rawmax is match('^[0-9]+$') else 0 -%}
               {%- set reason = '' -%}
               {%- if gid == '' -%}
                 {%- set reason = 'missing-episode-id' -%}
@@ -175,7 +179,8 @@
                 {%- set ep = a.startsAt | default('') | string -%}
                 {%- set s = ep | whlab_epoch -%}
                 {%- set age = (whlab_now_epoch | int) - s -%}
-                {%- set maxage = (whlab_action_max_age_seconds | default({}))[a.labels.remediation] | default(0, true) | int(0) -%}
+                {%- set rawmax = (whlab_action_max_age_seconds | default({}))[a.labels.remediation] | default(0, true) | string -%}
+                {%- set maxage = (rawmax | int(0)) if rawmax is match('^[0-9]+$') else 0 -%}
                 {%- set reason = '' -%}
                 {%- if ep in ['', 'None'] -%}
                   {%- set reason = 'missing-episode-time' -%}
