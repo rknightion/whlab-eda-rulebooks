@@ -31,7 +31,7 @@ lint:
 # events under tests/events/reject/ (wrong integration, missing label, unknown target, unapproved action) must start nothing,
 # events under tests/events/refuse/ (no valid episode time) must log action=refuse, an old episode and a stale or fresh
 # pending marker must give refuse, reclaim-stale and skip-duplicate, an action whose age limit is missing or a Boolean must
-# log action=refuse reason=no-valid-age-limit for both senders (explicit integer and digit-string limits are the controls),
+# log action=refuse reason=no-valid-age-limit for both senders (a limit that is a YAML literal block holding 3600, which is the string '3600' plus a newline, is refused too; explicit integer and digit-string limits are the controls),
 # and events under tests/events/refused-launch/
 # (an extra variable outside the event contract) must fail the job with "remediate: refused extra var <name>" before any log or state
 [group('check')]
@@ -71,7 +71,7 @@ test:
     echo "== an episode older than the action limit is refused"
     replay tests/events/alerting-firing-eventstream.json "$tmp/old" 2026-12-09T18:00:00Z >/dev/null
     grep -q 'action=refuse .*reason=episode-too-old' "$tmp/old/log/remediations.log" || { echo "FAIL: an old episode was not refused"; exit 1; }
-    echo "== an action whose age limit is missing, a Boolean or not a positive whole number of seconds is refused, at age zero and 10 s ahead of the clock"
+    echo "== an action whose age limit is missing, a Boolean, a block scalar or not a positive whole number of seconds is refused, at age zero and 10 s ahead of the clock"
     # The supported limit is a positive integer number of seconds (an integer, or a string of digits). Each variant runs the real
     # playbook from a temp copy of playbooks/ and vars/ whose policy file carries the variant limit; the checked-in policy is untouched.
     here="$PWD"
@@ -92,11 +92,13 @@ test:
       }
     # sender|event|clock at age zero|clock 10 s ahead of the clock (the episode starts 10 s after the clock)
     senders="alerting|tests/events/alerting-firing-eventstream.json|2026-12-09T16:00:00Z|2026-12-09T15:59:50Z irm|tests/events/irm-alert-group-created.json|2026-12-09T16:00:05Z|2026-12-09T15:59:55Z"
-    for variant in missing true false; do
+    for variant in missing true false block; do
       case "$variant" in
         missing) policy_variant missing -e 's/^whlab_action_max_age_seconds:.*/whlab_action_max_age_seconds: {}/' -e '/^  restart_demo_service: 3600$/d' ;;
         true) policy_variant true -e 's/^  restart_demo_service: 3600$/  restart_demo_service: true/' ;;
         false) policy_variant false -e 's/^  restart_demo_service: 3600$/  restart_demo_service: false/' ;;
+        # a YAML literal block scalar holding 3600 is the string '3600\n': a trailing newline is not a plain digits string
+        block) policy_variant block -e $'s/^  restart_demo_service: 3600$/  restart_demo_service: |\\\n    3600/' ;;
       esac
       for s in $senders; do
         IFS='|' read -r sender event c0 c1 <<<"$s"

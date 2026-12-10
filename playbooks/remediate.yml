@@ -122,8 +122,9 @@
         whlab_event: "{{ ansible_eda.event | default({}) }}"
         whlab_body: "{{ whlab_event.body if whlab_event.body is defined else (whlab_event.payload | default({})) }}"
         whlab_received_at: "{{ whlab_event.meta.received_at | default(whlab_now, true) }}"
-        # The age limit is read as text and accepted only as digits (an integer or a string of digits, in seconds), so a YAML
-        # true or false is never coerced to 1 or 0: anything else gives maxage 0, which refuses with no-valid-age-limit.
+        # The age limit is read as text and accepted only as digits from start to the absolute end of the string (an integer or a
+        # string of digits, in seconds; a trailing newline, as a YAML literal block gives, is refused), so a YAML true or false is
+        # never coerced to 1 or 0: anything else gives maxage 0, which refuses with no-valid-age-limit.
         whlab_items_json: |-
           {%- set out = [] -%}
           {%- set refused = [] -%}
@@ -141,7 +142,7 @@
               {%- set s = ep | whlab_epoch -%}
               {%- set age = (whlab_now_epoch | int) - s -%}
               {%- set rawmax = (whlab_action_max_age_seconds | default({}))[lab.remediation] | default(0, true) | string -%}
-              {%- set maxage = (rawmax | int(0)) if rawmax is match('^[0-9]+$') else 0 -%}
+              {%- set maxage = (rawmax | int(0)) if rawmax is match('^[0-9]+\\Z') else 0 -%}
               {%- set reason = '' -%}
               {%- if gid == '' -%}
                 {%- set reason = 'missing-episode-id' -%}
@@ -180,7 +181,7 @@
                 {%- set s = ep | whlab_epoch -%}
                 {%- set age = (whlab_now_epoch | int) - s -%}
                 {%- set rawmax = (whlab_action_max_age_seconds | default({}))[a.labels.remediation] | default(0, true) | string -%}
-                {%- set maxage = (rawmax | int(0)) if rawmax is match('^[0-9]+$') else 0 -%}
+                {%- set maxage = (rawmax | int(0)) if rawmax is match('^[0-9]+\\Z') else 0 -%}
                 {%- set reason = '' -%}
                 {%- if ep in ['', 'None'] -%}
                   {%- set reason = 'missing-episode-time' -%}
