@@ -83,6 +83,30 @@ test:
     if ansible-playbook playbooks/remediate.yml -i whlab-target, -c local -e "@tests/events/refused-launch/controller-test-setting.json" >"$tmp/ctl.out" 2>&1; then echo "FAIL: a test setting was accepted under the controller"; exit 1; fi
     grep -q "remediate: refused extra var whlab_dry_run" "$tmp/ctl.out" || { echo "FAIL: wrong refusal message under the controller"; exit 1; }
     ! test -e "$tmp/launch/log" || { echo "FAIL: a refused launch wrote a log"; exit 1; }
+    echo "== a launch extra variable cannot switch the refusal check off (extra vars beat task and play vars)"
+    # launch_refused <name> <args...>: a launch that must fail with the refusal for <name> and write no log or state.
+    # Test settings are given so that a bypass would end in a harmless dry run on temp directories, never real work.
+    safe="-e whlab_become=false -e whlab_dry_run=true -e whlab_log_dir=$tmp/bypass/log -e whlab_state_dir=$tmp/bypass/state"
+    launch_refused() { local name="$1"; shift
+      if ansible-playbook playbooks/remediate.yml -i whlab-target, -c local "$@" >"$tmp/bypass.out" 2>&1; then echo "FAIL: launch with $name was accepted"; exit 1; fi
+      grep -q "remediate: refused extra var $name\$" "$tmp/bypass.out" || { echo "FAIL: $name was not the refusal"; cat "$tmp/bypass.out"; exit 1; }
+      ! test -e "$tmp/bypass" || { echo "FAIL: a refused launch with $name wrote a log or state"; exit 1; }; }
+    # command-line replay mode (no awx_job_id): the refusal list and the allowlist are not settable
+    launch_refused whlab_refused_extra $safe -e whlab_replay_now=$now -e "$ids" -e @tests/events/alerting-firing-eventstream.json -e '{"whlab_refused_extra": []}'
+    launch_refused whlab_allowed_extra_vars $safe -e whlab_replay_now=$now -e "$ids" -e @tests/events/alerting-firing-eventstream.json -e '{"whlab_allowed_extra_vars": ["ansible_eda", "whlab_source", "whlab_allowed_extra_vars", "whlab_dry_run", "whlab_force", "whlab_log_dir", "whlab_state_dir", "whlab_become", "whlab_replay_now", "whlab_irm_integration_ids", "whlab_restart_healthy_unit"]}'
+    launch_refused whlab_under_controller $safe -e whlab_replay_now=$now -e "$ids" -e @tests/events/alerting-firing-eventstream.json -e '{"whlab_under_controller": true}'
+    # controller mode (awx_job_id given): the same names, and the controller flag turned off, are refused
+    ctl='{"awx_job_id": 1, "whlab_source": "eventstream-alerting"}'
+    launch_refused whlab_refused_extra -e "$ctl" -e @tests/events/alerting-firing-eventstream.json -e '{"whlab_refused_extra": []}'
+    launch_refused whlab_under_controller -e "$ctl" -e @tests/events/alerting-firing-eventstream.json -e '{"whlab_under_controller": false}'
+    launch_refused whlab_under_controller -e "$ctl" -e @tests/events/alerting-firing-eventstream.json -e '{"whlab_under_controller": false, "whlab_refused_extra": []}'
+    # the play variables behind a security decision are refused by name as well
+    for v in whlab_is_dry_run whlab_irm_ids whlab_restart_healthy whlab_state_path whlab_log_path; do
+      launch_refused $v -e "$ctl" -e @tests/events/alerting-firing-eventstream.json -e "{\"$v\": \"x\"}"
+    done
+    echo "== the other names the controller injects are not refused (awx_job_id itself is in the controller-mode cases above)"
+    ansible-playbook playbooks/remediate.yml -i whlab-target, -c local $safe -e whlab_replay_now=$now -e "$ids" -e @tests/events/alerting-firing-eventstream.json \
+      -e '{"awx_job_launch_type": "manual", "tower_job_launch_type": "manual", "awx_user_name": "eda", "tower_inventory_id": 1, "awx_execution_node": "n", "whlab_source": "eventstream-alerting"}' >"$tmp/injected.out" 2>&1 || { echo "FAIL: a controller-injected name was refused"; cat "$tmp/injected.out"; exit 1; }
 
 # Everything that needs only the toolchain
 [group('check')]

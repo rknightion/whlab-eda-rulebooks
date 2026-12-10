@@ -84,8 +84,10 @@ after queuing the event, before any rule runs.
   fixed on the template (`limit` is `whlab-target`). `remediate.yml` reads that one shape for all three paths, so you can
   replay any sample event from the command line. AAP cannot restrict *which* extra variables a prompt accepts, so the
   playbook does: its first task fails the job with `remediate: refused extra var <name>` for any extra variable except
-  `ansible_eda`, `whlab_source` and the controller's own `awx_*` and `tower_*` variables, before any task that changes state
-  and before it connects to the target. The names come from `playbooks/lookup_plugins/whlab_extra_vars.py`, which reads
+  `ansible_eda`, `whlab_source` and the exact names the controller injects (`awx_` and `tower_` plus `job_id`, `job_launch_type`,
+  `user_*`, `inventory_*`, `job_template_*` and the rest, listed with their AWX source in the task comment), before any task that
+  changes state and before it connects to the target. The check reads only that lookup and literals, so a launch variable such as
+  `whlab_refused_extra` or `whlab_under_controller` cannot switch it off: naming it is itself refused. The names come from `playbooks/lookup_plugins/whlab_extra_vars.py`, which reads
   what the run was given with `-e` (the controller passes job extra variables that way); inventory and play variables are
   not in that list. The allowlist is closed, so `ansible_*` connection variables, the test settings (`whlab_dry_run`,
   `whlab_force`, `whlab_log_dir`, `whlab_state_dir`, `whlab_become`, `whlab_replay_now`) and the inventory-only variables
@@ -155,7 +157,7 @@ after queuing the event, before any rule runs.
   view). It is not an organisation admin, and `configure.yml` removes the Organization Admin assignment earlier runs gave it.
   Username/password go in the EDA AAP credential; a token would need a non-idempotent create on every run. The activation
   containers reach the gateway as `https://aap.whlab.internal` (podman copies the VM's `/etc/hosts` into containers).
-- **Both projects are pinned.** `whlab_project_revision` (a tag or commit, default `v1.0.3`) is the branch of the Controller
+- **Both projects are pinned.** `whlab_project_revision` (a tag or commit, default `v1.0.4`) is the branch of the Controller
   project and of the EDA project; `configure.yml` refuses `main`, `master` or `HEAD`. The Controller project does not update on
   launch and does not allow a branch override. To ship a change: push, tag, change the variable, run
   `just configure --tags controller,eda`.
