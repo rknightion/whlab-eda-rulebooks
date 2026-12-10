@@ -157,7 +157,7 @@ after queuing the event, before any rule runs.
   view). It is not an organisation admin, and `configure.yml` removes the Organization Admin assignment earlier runs gave it.
   Username/password go in the EDA AAP credential; a token would need a non-idempotent create on every run. The activation
   containers reach the gateway as `https://aap.whlab.internal` (podman copies the VM's `/etc/hosts` into containers).
-- **Both projects are pinned.** `whlab_project_revision` (a tag or commit, default `v1.0.5`) is the branch of the Controller
+- **Both projects are pinned.** `whlab_project_revision` (a tag or commit, default `v1.0.6`) is the branch of the Controller
   project and of the EDA project; `configure.yml` refuses `main`, `master` or `HEAD`. The Controller project does not update on
   launch and does not allow a branch override. To ship a change: push, tag, change the variable, run
   `just configure --tags controller,eda`.
