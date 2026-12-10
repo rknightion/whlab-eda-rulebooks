@@ -157,7 +157,7 @@ after queuing the event, before any rule runs.
   view). It is not an organisation admin, and `configure.yml` removes the Organization Admin assignment earlier runs gave it.
   Username/password go in the EDA AAP credential; a token would need a non-idempotent create on every run. The activation
   containers reach the gateway as `https://aap.whlab.internal` (podman copies the VM's `/etc/hosts` into containers).
-- **Both projects are pinned.** `whlab_project_revision` (a tag or commit, default `v1.0.6`) is the branch of the Controller
+- **Both projects are pinned.** `whlab_project_revision` (a tag or commit, default `v1.0.7`) is the branch of the Controller
   project and of the EDA project; `configure.yml` refuses `main`, `master` or `HEAD`. The Controller project does not update on
   launch and does not allow a branch override. To ship a change: push, tag, change the variable, run
   `just configure --tags controller,eda`.
@@ -186,9 +186,11 @@ after queuing the event, before any rule runs.
   Red Hat's example inventory. D4s_v5 matches the tested minimum (4 vCPU, 16 GB) and nothing more.
 - **Rulebook source for event streams is a placeholder `ansible.eda.webhook`.** AAP replaces it with `pg_listener` through
   the activation's event stream mapping (`source_name`), and the placeholder keeps the rulebook runnable locally.
-- **Condition on `commonLabels.remediation` and `commonLabels.target_host`, as PLAN.md says.** This only matches when every alert in a notification carries
-  the label. Rule-level simplified routing groups by rule, so the lab rules satisfy that. A shared notification policy that merges
-  rules would need the condition changed to look at `alerts`.
+- **Condition on `commonLabels.remediation` and `commonLabels.target_host`, as PLAN.md says.** `commonLabels` holds a label only when every
+  alert in the notification carries it with the same value, so each notification group needs one shared value for each of `target_host` and
+  `remediation`. Presence on every alert is not enough: two series from one rule can carry different `target_host` values and the target
+  then drops out of the grouped notification, so no job starts. The lab groups by both labels. See section 6.7 of the guide for per-series
+  labels and host selection. A shared notification policy that merges rules would need the condition changed to look at `alerts`.
 
 ## Checks run, and what they do not prove
 
