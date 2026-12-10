@@ -18,6 +18,10 @@ aap_controller_percent_memory_capacity: 0.5
 aap_install_timeout_seconds: 5400
 # Set true to re-run the installer on an already installed host (upgrade or repair).
 aap_force_install: false
+# Optional. Path ON THE VM to a PEM file with the CA that signed a certificate you bring (installer variable custom_ca_cert).
+# The installer adds it to the trust bundle that activations use, so the gateway certificate is then verified against it too.
+# Leave empty to use the installer's own CA.
+aap_custom_ca_cert: ""
 
 # Red Hat subscription manager. Leave both empty on a pay-as-you-go RHEL image: Azure RHUI
 # already provides BaseOS and AppStream. Set both for a BYOS image.
@@ -35,11 +39,35 @@ aap_admin_user: admin
 # URL the EDA activation containers use to reach the gateway on the same VM.
 # AAP 2.5 and later: the controller API sits behind the gateway at /api/controller/
 eda_aap_internal_url: "https://{{ aap_fqdn }}/api/controller/"
-# The "Red Hat Ansible Automation Platform" EDA credential takes only a yes/no for verification, no CA. "true" checks the
-# gateway certificate against the trust store inside the decision environment image, which does not contain the installer
-# CA (artifacts/aap-ca.crt) unless you add it. Leave false until the image trusts that CA, see README.md, "TLS from the
-# activation to the controller".
-eda_aap_verify_ssl: false
+# The "Red Hat Ansible Automation Platform" EDA credential takes only a yes/no for verification, no CA file. true checks the
+# gateway certificate against the trust bundle the installer mounts into every activation container, which holds the
+# installer CA (the one install.yml fetches to artifacts/aap-ca.crt) and, when set, aap_custom_ca_cert. The gateway certificate
+# must name aap_fqdn. See README.md, "TLS from the activation to the controller".
+eda_aap_verify_ssl: true
+
+# ---- Routes ----------------------------------------------------------------------------
+# Same switches as terraform (enable_path_a, enable_path_b, enable_path_b_queue, enable_path_c, enable_irm). Everything off by
+# default: set only the routes the deployment has approved (in inventory/hosts.yml or with -e). configure.yml creates only the
+# credentials, event streams and activations those routes need, and an IRM stream only when enable_irm is on with B or C.
+# Turning a route off later does not delete what an earlier run created.
+whlab_enable_path_a: false
+whlab_enable_path_b: false
+whlab_enable_path_b_queue: false
+whlab_enable_path_c: false
+whlab_enable_irm: false
+# A and B-queue put the alert on the Service Bus queue, so EDA pulls it. B and C reach an alerting event stream. IRM over
+# B or C reaches its own event stream, and IRM over A rides the Service Bus queue.
+whlab_use_servicebus: "{{ whlab_enable_path_a | bool or whlab_enable_path_b_queue | bool }}"
+whlab_use_alerting_stream: "{{ whlab_enable_path_b | bool or whlab_enable_path_c | bool }}"
+whlab_use_irm_stream: "{{ whlab_enable_irm | bool and (whlab_enable_path_b | bool or whlab_enable_path_c | bool) }}"
+# IRM integration ids allowed to start a job (alert_group.integration_id). The IRM integration is created after AAP is
+# configured, so this starts empty (no IRM alert group starts a job); put the id here and run configure.yml again before
+# turning IRM deliveries on. configure.yml gives it to the rulebooks (activation extra vars) and to remediate.yml (inventory
+# variable of the whlab-target host). It is not in vars/remediation-policy.yml and must never be a launch extra variable.
+whlab_irm_integration_ids: []
+# Lab only. The lab alerts are synthetic and fire on a healthy unit, so the unit counts as recovered only if it started at or
+# after the alert began. Production: false, which restarts the unit only when it is not running.
+whlab_restart_healthy_unit: false
 
 # ---- Controller objects ----------------------------------------------------------------
 whlab_org: whlab
@@ -60,7 +88,7 @@ controller_project_url: "{{ eda_project_url }}"
 # Both projects are pinned to one reviewed revision of that repository: a tag or a commit, never a branch, and the
 # controller project does not update on launch. To ship a change, push it, tag it, set the tag here and run
 # configure.yml (tags controller and eda). The tag below must exist in the repository before configure.yml runs.
-whlab_project_revision: v1.0.0
+whlab_project_revision: v1.0.2
 
 # ---- EDA objects -----------------------------------------------------------------------
 eda_project_name: whlab-rulebooks

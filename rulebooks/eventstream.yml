@@ -34,8 +34,16 @@
             extra_vars:
               whlab_source: eventstream-alerting
 
+    # Logs only what is needed to reconcile the event (route, episode key, status, alert name), never the payload:
+    # annotations, messages and other free text from the sender stay out of the activation log.
     - name: Resolved notification is logged only
       condition: event.payload.status == "resolved"
       action:
-        print_event:
-          pretty: true
+        debug:
+          msg: >-
+            resolved route={{ event.payload.commonLabels.whlab_path | default('unknown') }}
+            episode={{ event.payload.commonLabels.target_host | default('unknown') }}__{{
+            event.payload.commonLabels.remediation | default('unknown') }}__{{
+            (event.payload.alerts | default([{}]) | first).startsAt | default('unknown') }}
+            status={{ event.payload.status }}
+            alert={{ event.payload.commonLabels.alertname | default('unknown') }}

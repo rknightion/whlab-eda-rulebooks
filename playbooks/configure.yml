@@ -107,6 +107,9 @@
           ansible_host: "{{ whlab_target_address }}"
           ansible_user: "{{ whlab_target_user }}"
           ansible_become: true
+          # Read by remediate.yml as inventory variables, never as launch extra variables (remediate.yml refuses those).
+          whlab_irm_integration_ids: "{{ whlab_irm_integration_ids }}"
+          whlab_restart_healthy_unit: "{{ whlab_restart_healthy_unit | bool }}"
 
     - name: Create the project that holds remediate.yml
       ansible.controller.project:
@@ -133,7 +136,7 @@
         become_enabled: true
         limit: "{{ whlab_target_host }}"
         # Extra variables are the one prompt EDA needs: it passes the event as ansible_eda.event and the source in
-        # whlab_source. remediate.yml refuses anything else that matters when it runs under the controller.
+        # whlab_source. remediate.yml fails the job ("remediate: refused extra var <name>") for any other extra variable.
         # Everything else is fixed on the template.
         ask_variables_on_launch: true
         ask_limit_on_launch: false
@@ -179,23 +182,33 @@
       whlab_allowed_targets: "{{ whlab_allowed_targets }}"
       whlab_irm_integration_ids: "{{ whlab_irm_integration_ids }}"
   tasks:
-    - name: Check the required inputs are present
+    - name: Check the route switches and the inputs of the enabled routes
       ansible.builtin.assert:
         that:
-          - eda_es_hmac_secret | length > 0
-          - eda_es_irm_token | length > 0
-          - eda_sb_listen_connection_string | length > 0
+          - whlab_use_servicebus | bool or whlab_use_alerting_stream | bool or whlab_use_irm_stream | bool
+          - not (whlab_use_alerting_stream | bool) or eda_es_hmac_secret | length > 0
+          - not (whlab_use_irm_stream | bool) or eda_es_irm_token | length > 0
+          - not (whlab_use_servicebus | bool) or eda_sb_listen_connection_string | length > 0
           - eda_project_url | length > 0
           - whlab_project_revision | length > 0
           - whlab_project_revision not in ['main', 'master', 'HEAD']
           - eda_de_pin | length > 0
           - eda_de_pin != 'latest'
         fail_msg: >-
-          Export WHLAB_ES_HMAC_SECRET, WHLAB_ES_IRM_TOKEN, WHLAB_SB_LISTEN_CONNECTION_STRING
-          and WHLAB_PROJECT_URL, see env.example. Set whlab_project_revision to a tag or commit (never a branch
+          Enable at least one route (whlab_enable_path_a, _b, _b_queue, _c; whlab_enable_irm only with b or c, or a).
+          Export WHLAB_ES_HMAC_SECRET (routes B and C), WHLAB_ES_IRM_TOKEN (IRM over B or C),
+          WHLAB_SB_LISTEN_CONNECTION_STRING (routes A and B-queue) and WHLAB_PROJECT_URL, see env.example.
+          Set whlab_project_revision to a tag or commit (never a branch
           name) and eda_de_pin to the decision environment version tag or sha256 digest (never latest).
         quiet: true
       no_log: true
+
+    - name: Warn that IRM will start no job until its integration id is known
+      ansible.builtin.debug:
+        msg: >-
+          whlab_enable_irm is on but whlab_irm_integration_ids is empty, so no IRM alert group starts a job. Create the IRM
+          integration (terraform/grafana), put its id in whlab_irm_integration_ids in the inventory and run configure.yml again.
+      when: whlab_enable_irm | bool and whlab_irm_integration_ids | length == 0
 
     - name: Create the credential type that carries the Service Bus connection string
       ansible.eda.credential_type:
@@ -211,6 +224,7 @@
         injectors:
           extra_vars:
             sb_conn_str: "{{ '{{ conn_str }}' }}"
+      when: whlab_use_servicebus | bool
 
     - name: Create the Service Bus listener credential
       ansible.eda.credential:
@@ -220,6 +234,7 @@
         inputs:
           conn_str: "{{ eda_sb_listen_connection_string }}"
       no_log: true
+      when: whlab_use_servicebus | bool
 
     - name: Create the credential EDA uses to call the controller
       ansible.eda.credential:
@@ -230,6 +245,8 @@
           host: "{{ eda_aap_internal_url }}"
           username: "{{ whlab_svc_user }}"
           password: "{{ whlab_svc_password }}"
+          # On: the activation container checks the gateway certificate against the trust bundle the installer mounts
+          # into it, which holds the installer CA (and aap_custom_ca_cert). See README.md, "TLS from the activation to the controller".
           verify_ssl: "{{ eda_aap_verify_ssl | bool }}"
       no_log: true
 
@@ -244,6 +261,7 @@
           http_header_key: x-grafana-alerting-signature
           signature_encoding: hex
       no_log: true
+      when: whlab_use_alerting_stream | bool
 
     - name: Create the token credential for the IRM event stream
       ansible.eda.credential:
@@ -254,6 +272,7 @@
           token: "{{ eda_es_irm_token }}"
           http_header_key: Authorization
       no_log: true
+      when: whlab_use_irm_stream | bool
 
     - name: Create the source control credential for a private rulebook project
       ansible.eda.credential:
@@ -308,6 +327,7 @@
         uuid: "{{ eda_es_alerting_uuid }}"
         headers: "{{ eda_es_headers }}"
         forward_events: "{{ eda_es_forward_events | bool }}"
+      when: whlab_use_alerting_stream | bool
 
     - name: Create the IRM event stream (token)
       ansible.eda.event_stream:
@@ -317,6 +337,7 @@
         uuid: "{{ eda_es_irm_uuid }}"
         headers: "{{ eda_es_headers }}"
         forward_events: "{{ eda_es_forward_events | bool }}"
+      when: whlab_use_irm_stream | bool
 
     - name: Create the Service Bus activation
       ansible.eda.rulebook_activation:
@@ -332,6 +353,7 @@
         restart_policy: "{{ eda_activation_restart_policy }}"
         restart_on_project_update: true
         state: enabled
+      when: whlab_use_servicebus | bool
 
     - name: Create the alerting event stream activation
       ansible.eda.rulebook_activation:
@@ -350,6 +372,7 @@
         restart_policy: "{{ eda_activation_restart_policy }}"
         restart_on_project_update: true
         state: enabled
+      when: whlab_use_alerting_stream | bool
 
     - name: Create the IRM event stream activation
       ansible.eda.rulebook_activation:
@@ -368,6 +391,7 @@
         restart_policy: "{{ eda_activation_restart_policy }}"
         restart_on_project_update: true
         state: enabled
+      when: whlab_use_irm_stream | bool
 
     - name: Write the event stream paths for APIM and Application Gateway
       ansible.builtin.copy:
@@ -376,7 +400,10 @@
         mode: "0644"
       delegate_to: localhost
       vars:
-        whlab_paths:
-          es_alerting_path: "{{ eda_es_path_prefix }}/{{ eda_es_alerting_uuid }}/post/"
-          es_irm_path: "{{ eda_es_path_prefix }}/{{ eda_es_irm_uuid }}/post/"
-          note: Use these as es-alerting-path and es-irm-path. Host is the APIM or Application Gateway name, never this VM.
+        whlab_paths: >-
+          {{ ({'es_alerting_path': eda_es_path_prefix ~ '/' ~ eda_es_alerting_uuid ~ '/post/'} if whlab_use_alerting_stream | bool else {})
+             | combine({'es_irm_path': eda_es_path_prefix ~ '/' ~ eda_es_irm_uuid ~ '/post/'} if whlab_use_irm_stream | bool else {})
+             | combine({'note': whlab_paths_note}) }}
+        whlab_paths_note: >-
+          Use these as es-alerting-path and es-irm-path. Host is the APIM or Application Gateway name, never this VM.
+          Only the streams of the enabled routes are listed.

@@ -5,23 +5,34 @@
 #   Event stream     event.payload         = the Grafana alerting webhook JSON
 #   IRM stream       event.payload         = the IRM outgoing webhook JSON (alert_group.*)
 #
-# The rulebooks decide first; this playbook checks again before it touches anything, with the same
-# lists (vars/remediation-policy.yml): approved remediation label, target in the allowlist and, for IRM,
-# an allowed integration. An event that fails any of them yields no work.
+# Order of work, so that nothing changes the target before the episode is claimed:
+#   1. Refuse any extra variable outside the event contract (ansible_eda, whlab_source). Fails the job with
+#      "remediate: refused extra var <name>" before any other task. Under the controller the test settings are refused too.
+#   2. Read the event and keep only what is authorised: approved remediation label, target in the allowlist and,
+#      for IRM, an allowed integration (the lists in vars/remediation-policy.yml and the inventory variable
+#      whlab_irm_integration_ids). An authorised alert without a valid episode time, or older than the age limit of
+#      its action (whlab_action_max_age_seconds), is refused and logged. Anything else yields no work.
+#   3. Look up the markers, then read the demo unit (installed by install.yml, never here), then claim the episode.
+#   4. Restart, check the unit is running, log, mark done.
 #
-# Dedupe: one remediation per target, action and firing episode (Grafana startsAt, or IRM alert group
-# id and created_at). A pending marker is written before the restart and a done marker after it, so a
-# run that dies in between leaves a record the next delivery reconciles: if the unit has been started
-# since the alert began, the restart is not repeated. Markers older than whlab_marker_retention_hours
-# are deleted. Dry runs keep their markers in a separate directory.
+# Dedupe: one remediation per target, action and firing episode (Grafana startsAt, or IRM alert group id and
+# created_at). A pending marker is written before the restart and a done marker after it. A pending marker younger
+# than whlab_pending_stale_seconds means another job is on it (skip-duplicate). An older one is a run that died:
+# the new job takes it over (reclaim-stale) and does the work. Markers older than whlab_marker_retention_hours are
+# deleted, which is why the age limit of an action must stay below it. Dry runs keep their markers in a separate
+# directory. The claim is a stat then a write, so one executor at a time is the supported setup (allow_simultaneous
+# is false on the template).
 #
-# Every authorised alert the job handles gets exactly one line in the remediation log, with action=
+# Every authorised alert the job handles gets its own line in the remediation log, appended and never replaced,
+# with action=
 #   restart          the demo service was restarted for it
-#   skip-recovered   the unit had already been started since the alert began, so no restart
-#   skip-duplicate   the same target, action and episode is already done, or is being done by another job
-#                    (a pending marker younger than whlab_pending_grace_seconds); no restart, markers untouched
-# (action=dry-run on a command-line replay). Parallel alerts from one episode therefore log one restart and
-# the rest as skip-duplicate, and never vanish silently.
+#   reclaim-stale    a stale pending marker was taken over and the restart then ran
+#   skip-recovered   the fault is already gone: the unit is running and, when whlab_restart_healthy_unit is true
+#                    (lab only), was also started at or after the alert began; no restart
+#   skip-duplicate   the same target, action and episode is already done, or is being done by another job; markers untouched
+#   refuse           authorised alert with no valid episode time, or outside the age limit; reason= says which
+# (action=dry-run on a command-line replay). Parallel alerts from one episode log one restart and the rest as
+# skip-duplicate, and never vanish silently.
 - name: Remediate a Grafana alert by restarting the demo service
   hosts: whlab-target
   gather_facts: false
@@ -31,61 +42,111 @@
   vars:
     whlab_source: unknown
     whlab_marker_retention_hours: 24
-    whlab_pending_grace_seconds: 120
+    whlab_pending_stale_seconds: 120
+    whlab_clock_skew_seconds: 300
     whlab_known_sources: [servicebus, servicebus-irm, eventstream-alerting, eventstream-irm]
-    # Test settings. Only a command-line replay may set these: under the controller they must be absent.
+    # Inventory variables, set on the controller inventory host by configure.yml. Never extra variables.
+    whlab_irm_ids: "{{ whlab_irm_integration_ids | default([]) }}"
+    whlab_restart_healthy: "{{ whlab_restart_healthy_unit | default(false) | bool }}"
+    # Test settings. Only a command-line replay may set these: under the controller they are refused.
     whlab_is_dry_run: "{{ whlab_dry_run | default(false) | bool }}"
     whlab_is_forced: "{{ whlab_force | default(false) | bool }}"
     whlab_log_path: "{{ whlab_log_dir | default('/var/log/whlab') }}"
     whlab_state_path: "{{ whlab_state_dir | default('/var/lib/whlab') }}{{ '/dry-run' if whlab_is_dry_run | bool else '' }}"
     whlab_under_controller: "{{ awx_job_id is defined or tower_job_id is defined }}"
+    whlab_job_id: "{{ awx_job_id | default(tower_job_id | default('replay')) }}"
+    whlab_now_epoch: "{{ whlab_now | whlab_epoch }}"
+    whlab_marker_now_epoch: "{{ now(utc=true).timestamp() | int }}"
   tasks:
-    - name: Refuse launch-time overrides of the test settings
+    - name: Refuse extra variables outside the event contract
+      ansible.builtin.fail:
+        msg: "remediate: refused extra var {{ whlab_refused_extra | join('; remediate: refused extra var ') }}"
+      vars:
+        whlab_contract_extra_vars: [ansible_eda, whlab_source]
+        whlab_replay_extra_vars:
+          - whlab_dry_run
+          - whlab_force
+          - whlab_log_dir
+          - whlab_state_dir
+          - whlab_become
+          - whlab_replay_now
+          - whlab_irm_integration_ids
+          - whlab_restart_healthy_unit
+        whlab_allowed_extra_vars: "{{ whlab_contract_extra_vars + ([] if whlab_under_controller | bool else whlab_replay_extra_vars) }}"
+        # The controller adds its own awx_* and tower_* variables to every job.
+        whlab_refused_extra: "{{ query('whlab_extra_vars') | difference(whlab_allowed_extra_vars) | reject('match', '^(awx|tower)_') | list }}"
+      when: whlab_refused_extra | length > 0
+
+    - name: Check the job came from the controller with a known source
       ansible.builtin.assert:
         that:
-          - whlab_dry_run is not defined
-          - whlab_force is not defined
-          - whlab_log_dir is not defined
-          - whlab_state_dir is not defined
-          - whlab_become is not defined
           - whlab_source in whlab_known_sources
           - ansible_eda is defined
         fail_msg: >-
           The job template accepts only whlab_source (one of {{ whlab_known_sources | join(', ') }}) and the event
-          from EDA. Dry-run, force, log, state and privilege settings are for command-line replays only.
+          from EDA.
         quiet: true
       when: whlab_under_controller | bool
 
-    - name: Normalise the event into a list of authorised remediations
+    - name: Fix the clock for this run
       ansible.builtin.set_fact:
-        whlab_now: "{{ now(utc=true, fmt='%Y-%m-%dT%H:%M:%SZ') }}"
-        whlab_items: "{{ whlab_items_json | from_json }}"
+        whlab_now: "{{ whlab_replay_now if whlab_replay_now is defined else now(utc=true, fmt='%Y-%m-%dT%H:%M:%SZ') }}"
+
+    - name: Check the clock is valid
+      ansible.builtin.assert:
+        that: whlab_now_epoch | int > 0
+        fail_msg: whlab_replay_now must be a UTC timestamp such as 2026-12-09T16:30:00Z.
+        quiet: true
+
+    - name: Normalise the event into authorised remediations, and authorised alerts to refuse
+      ansible.builtin.set_fact:
+        whlab_parsed: "{{ whlab_items_json | from_json }}"
       vars:
         whlab_event: "{{ ansible_eda.event | default({}) }}"
         whlab_body: "{{ whlab_event.body if whlab_event.body is defined else (whlab_event.payload | default({})) }}"
-        whlab_received_at: "{{ whlab_event.meta.received_at | default(now(utc=true, fmt='%Y-%m-%dT%H:%M:%SZ'), true) }}"
+        whlab_received_at: "{{ whlab_event.meta.received_at | default(whlab_now, true) }}"
         whlab_items_json: |-
           {%- set out = [] -%}
+          {%- set refused = [] -%}
           {%- if whlab_body.alert_group is defined -%}
             {%- set g = whlab_body.alert_group -%}
             {%- set lab = ((g.last_alert | default({}, true)).payload | default({}, true)).commonLabels | default({}, true) -%}
             {%- if g.state | default('new') != 'resolved'
                    and whlab_body.event.type | default('') == 'alert group created'
-                   and (g.integration_id | default('')) in whlab_irm_integration_ids
+                   and (g.integration_id | default('')) in whlab_irm_ids
                    and (lab.remediation | default('')) in whlab_allowed_actions
                    and (lab.target_host | default('')) in whlab_allowed_targets
                    and (lab.target_host | default('')) == inventory_hostname -%}
-              {%- set episode = g.id ~ '_' ~ (g.created_at | default(whlab_received_at)) -%}
-              {%- set _ = out.append({
-                    'name': g.title | default('irm alert group') | replace('"', "'"),
-                    'fingerprint': 'irm-' ~ g.id,
+              {%- set gid = g.id | default('') | string -%}
+              {%- set ep = g.created_at | default('') | string -%}
+              {%- set s = ep | whlab_epoch -%}
+              {%- set age = (whlab_now_epoch | int) - s -%}
+              {%- set maxage = (whlab_action_max_age_seconds | default({}))[lab.remediation] | default(0) | int -%}
+              {%- set reason = '' -%}
+              {%- if gid == '' -%}
+                {%- set reason = 'missing-episode-id' -%}
+              {%- elif ep in ['', 'None'] -%}
+                {%- set reason = 'missing-episode-time' -%}
+              {%- elif s == 0 -%}
+                {%- set reason = 'invalid-episode-time' -%}
+              {%- elif age < 0 - (whlab_clock_skew_seconds | int) -%}
+                {%- set reason = 'episode-in-future' -%}
+              {%- elif age > maxage -%}
+                {%- set reason = 'episode-too-old' -%}
+              {%- endif -%}
+              {%- set episode = gid ~ '_' ~ ep -%}
+              {%- set rec = {
+                    'name': g.title | default('irm alert group') | string | regex_replace('[\r\n"]+', ' '),
+                    'fingerprint': 'irm-' ~ (gid | regex_replace('[^A-Za-z0-9_.-]', '_')),
                     'path': 'irm',
-                    'received': whlab_received_at,
+                    'received': whlab_received_at | string | regex_replace('[^A-Za-z0-9_.:+-]', '_'),
                     'target': lab.target_host,
                     'action': lab.remediation,
-                    'episode': episode,
+                    'episode': episode | regex_replace('[^A-Za-z0-9_.:+-]', '_'),
                     'key': (lab.target_host ~ '__' ~ lab.remediation ~ '__' ~ episode) | regex_replace('[^A-Za-z0-9_.-]', '_'),
-                    'starts_at': g.created_at | default(whlab_received_at)}) -%}
+                    'starts_at': ep,
+                    'reason': reason} -%}
+              {%- set _ = (refused if reason != '' else out).append(rec) -%}
             {%- endif -%}
           {%- else -%}
             {%- for a in whlab_body.alerts | default([]) -%}
@@ -93,34 +154,50 @@
                      and (a.labels.remediation | default('')) in whlab_allowed_actions
                      and (a.labels.target_host | default('')) in whlab_allowed_targets
                      and (a.labels.target_host | default('')) == inventory_hostname -%}
-                {%- set episode = a.startsAt | default(whlab_received_at) -%}
-                {%- set _ = out.append({
-                      'name': a.labels.alertname | default('unknown') | replace('"', "'"),
-                      'fingerprint': a.fingerprint | default('none'),
-                      'path': a.labels.whlab_path | default('unknown'),
-                      'received': whlab_received_at,
+                {%- set ep = a.startsAt | default('') | string -%}
+                {%- set s = ep | whlab_epoch -%}
+                {%- set age = (whlab_now_epoch | int) - s -%}
+                {%- set maxage = (whlab_action_max_age_seconds | default({}))[a.labels.remediation] | default(0) | int -%}
+                {%- set reason = '' -%}
+                {%- if ep in ['', 'None'] -%}
+                  {%- set reason = 'missing-episode-time' -%}
+                {%- elif s == 0 -%}
+                  {%- set reason = 'invalid-episode-time' -%}
+                {%- elif age < 0 - (whlab_clock_skew_seconds | int) -%}
+                  {%- set reason = 'episode-in-future' -%}
+                {%- elif age > maxage -%}
+                  {%- set reason = 'episode-too-old' -%}
+                {%- endif -%}
+                {%- set rec = {
+                      'name': a.labels.alertname | default('unknown') | string | regex_replace('[\r\n"]+', ' '),
+                      'fingerprint': a.fingerprint | default('none') | string | regex_replace('[^A-Za-z0-9_.-]', '_'),
+                      'path': a.labels.whlab_path | default('unknown') | string | regex_replace('[^A-Za-z0-9_.-]', '_'),
+                      'received': whlab_received_at | string | regex_replace('[^A-Za-z0-9_.:+-]', '_'),
                       'target': a.labels.target_host,
                       'action': a.labels.remediation,
-                      'episode': episode,
-                      'key': (a.labels.target_host ~ '__' ~ a.labels.remediation ~ '__' ~ episode) | regex_replace('[^A-Za-z0-9_.-]', '_'),
-                      'starts_at': a.startsAt | default(whlab_received_at)}) -%}
+                      'episode': ep | regex_replace('[^A-Za-z0-9_.:+-]', '_'),
+                      'key': (a.labels.target_host ~ '__' ~ a.labels.remediation ~ '__' ~ ep) | regex_replace('[^A-Za-z0-9_.-]', '_'),
+                      'starts_at': ep,
+                      'reason': reason} -%}
+                {%- set _ = (refused if reason != '' else out).append(rec) -%}
               {%- endif -%}
             {%- endfor -%}
           {%- endif -%}
-          {{ out | to_json }}
+          {{ {'items': out, 'refused': refused} | to_json }}
+
+    - name: Set the authorised remediations apart from the refused alerts
+      ansible.builtin.set_fact:
+        whlab_items: "{{ whlab_parsed['items'] }}"
+        whlab_refused: "{{ whlab_parsed['refused'] | map('combine', {'verb': 'refuse'}) | list }}"
 
     - name: Report an event that holds nothing authorised
       ansible.builtin.debug:
         msg: No authorised remediation in this event (resolved, wrong integration, unapproved label or unknown target).
-      when: whlab_items | length == 0
+      when: whlab_items | length == 0 and whlab_refused | length == 0
 
     - name: Stop when the event holds nothing to remediate
       ansible.builtin.meta: end_play
-      when: whlab_items | length == 0
-
-    - name: Make sure the demo unit exists and runs
-      ansible.builtin.include_tasks: tasks/demo_service.yml
-      when: not whlab_is_dry_run | bool
+      when: whlab_items | length == 0 and whlab_refused | length == 0
 
     - name: Create the log and state directories
       ansible.builtin.file:
@@ -154,38 +231,41 @@
         label: "{{ item.0.fingerprint }} {{ item.1 }}"
       register: whlab_seen
 
-    - name: Work out which remediations are new, which are duplicates and which were interrupted
+    - name: Work out which remediations are new, which are stale and which are duplicates
       ansible.builtin.set_fact:
         whlab_split: "{{ whlab_split_json | from_json }}"
       vars:
-        whlab_now_epoch: "{{ now(utc=true).timestamp() | int }}"
-        # Done marker: duplicate. Pending marker younger than the grace period: another job is on it, so duplicate.
-        # Older pending marker without a done marker: the earlier run died, so it is reconciled below.
+        # Done marker: duplicate. Pending marker younger than the stale limit: another job is on it, so duplicate.
+        # Older pending marker without a done marker: the earlier run died, so this job takes it over.
+        # A second alert with the same key in this batch is a duplicate of the first.
         whlab_split_json: |-
           {%- set new = [] -%}
+          {%- set stale = [] -%}
           {%- set dup = [] -%}
-          {%- set interrupted = [] -%}
+          {%- set ns = namespace(keys=[]) -%}
           {%- for i in whlab_items -%}
             {%- set done = whlab_seen.results[loop.index0 * 2] -%}
             {%- set pend = whlab_seen.results[loop.index0 * 2 + 1] -%}
-            {%- set age = (whlab_now_epoch | int) - (pend.stat.mtime | default(0) | int) -%}
-            {%- set in_progress = pend.stat.exists and age < (whlab_pending_grace_seconds | int) -%}
-            {%- if not (whlab_is_forced | bool) and (done.stat.exists or in_progress) -%}
+            {%- set age = (whlab_marker_now_epoch | int) - (pend.stat.mtime | default(0) | int) -%}
+            {%- set in_progress = pend.stat.exists and age < (whlab_pending_stale_seconds | int) -%}
+            {%- if i.key in ns.keys or (not (whlab_is_forced | bool) and (done.stat.exists or in_progress)) -%}
               {%- set _ = dup.append(i) -%}
             {%- else -%}
-              {%- set _ = new.append(i) -%}
+              {%- set ns.keys = ns.keys + [i.key] -%}
               {%- if pend.stat.exists and not done.stat.exists -%}
-                {%- set _ = interrupted.append(i.fingerprint) -%}
+                {%- set _ = stale.append(i | combine({'reason': 'stale-pending', 'stale_for': age})) -%}
+              {%- else -%}
+                {%- set _ = new.append(i) -%}
               {%- endif -%}
             {%- endif -%}
           {%- endfor -%}
-          {{ {'new': new, 'dup': dup, 'interrupted': interrupted} | to_json }}
+          {{ {'new': new, 'stale': stale, 'dup': dup} | to_json }}
 
-    - name: Set the new and interrupted remediations apart from the duplicates
+    - name: Set the new, stale and duplicate remediations apart
       ansible.builtin.set_fact:
         whlab_new_items: "{{ whlab_split.new }}"
+        whlab_stale_items: "{{ whlab_split.stale }}"
         whlab_dup_items: "{{ whlab_split.dup }}"
-        whlab_interrupted: "{{ whlab_split.interrupted }}"
 
     - name: Report remediations that were skipped as duplicates
       ansible.builtin.debug:
@@ -196,55 +276,74 @@
 
     - name: Report remediations whose previous run did not finish
       ansible.builtin.debug:
-        msg: "A previous run left these unfinished, checking the unit state before acting: {{ whlab_interrupted | join(', ') }}"
-      when: whlab_interrupted | length > 0
+        msg: >-
+          A previous run left a pending marker older than {{ whlab_pending_stale_seconds }} s, taking it over:
+          {{ whlab_stale_items | map(attribute='fingerprint') | join(', ') }}
+      when: whlab_stale_items | length > 0
+
+    - name: Read the demo unit before claiming anything
+      ansible.builtin.systemd_service:
+        name: whlab-demo.service
+      register: whlab_unit
+      when: not whlab_is_dry_run | bool and (whlab_new_items | length + whlab_stale_items | length) > 0
+
+    - name: Check the demo unit is installed
+      ansible.builtin.assert:
+        that: whlab_unit.status.LoadState | default('') == 'loaded'
+        fail_msg: >-
+          whlab-demo.service is not installed on the target. remediate.yml never provisions it: run
+          playbooks/install.yml --tags demo first.
+        quiet: true
+      when: not whlab_is_dry_run | bool and (whlab_new_items | length + whlab_stale_items | length) > 0
+
+    - name: Convert the unit start time to epoch seconds
+      ansible.builtin.command:
+        argv: [date, -u, -d, "{{ whlab_unit.status.ActiveEnterTimestamp }}", +%s]
+      register: whlab_unit_start
+      changed_when: false
+      when:
+        - not whlab_is_dry_run | bool
+        - (whlab_new_items | length + whlab_stale_items | length) > 0
+        - whlab_unit.status.ActiveEnterTimestamp | default('') | length > 0
 
     - name: Record that the remediations are in progress, before the side effect
       ansible.builtin.copy:
         dest: "{{ whlab_state_path }}/handled/{{ item.key }}.pending"
         content: "{{ item | combine({'status': 'pending', 'since': whlab_now}) | to_json }}\n"
         mode: "0644"
-      loop: "{{ whlab_new_items }}"
+      loop: "{{ whlab_new_items + whlab_stale_items }}"
       loop_control:
         label: "{{ item.fingerprint }}"
-
-    - name: Read the demo unit before touching it
-      ansible.builtin.systemd_service:
-        name: whlab-demo.service
-      register: whlab_unit
-      when: not whlab_is_dry_run | bool
-
-    - name: Convert the unit start time and each alert start time to epoch seconds
-      ansible.builtin.command:
-        argv: [date, -u, -d, "{{ item }}", +%s]
-      loop: "{{ [whlab_unit.status.ActiveEnterTimestamp | default('')] + (whlab_new_items | map(attribute='starts_at') | list) }}"
-      register: whlab_dates
-      changed_when: false
-      failed_when: false
-      when: not whlab_is_dry_run | bool and item | length > 0
 
     - name: Plan a dry run, nothing is restarted
       ansible.builtin.set_fact:
         whlab_plan: >-
-          {{ (whlab_new_items | map('combine', {'verb': 'dry-run'}) | list)
-             + (whlab_dup_items | map('combine', {'verb': 'skip-duplicate'}) | list) }}
+          {{ ((whlab_new_items + whlab_stale_items) | map('combine', {'verb': 'dry-run'}) | list)
+             + (whlab_dup_items | map('combine', {'verb': 'skip-duplicate'}) | list)
+             + whlab_refused }}
       when: whlab_is_dry_run | bool
 
-    - name: Plan the restart, skipping alerts the unit has already recovered from
+    - name: Plan the restart, skipping alerts whose fault is already gone
       ansible.builtin.set_fact:
         whlab_plan: "{{ whlab_plan_json | from_json }}"
       vars:
-        whlab_epochs: "{{ whlab_dates.results | map(attribute='stdout', default='0') | map('int') | list }}"
         whlab_unit_active: "{{ whlab_unit.status.ActiveState | default('') == 'active' }}"
+        whlab_unit_started: "{{ whlab_unit_start.stdout | default('0') | int }}"
+        # The fault is a demo unit that is not running. In the lab the alerts are synthetic and fire on a healthy unit,
+        # so there (whlab_restart_healthy_unit) the unit counts as recovered only if it started at or after the alert began.
         whlab_plan_json: |-
           {%- set out = [] -%}
-          {%- for i in whlab_new_items -%}
-            {%- set s = whlab_epochs[loop.index] | int -%}
-            {%- set recovered = (whlab_unit_active | bool) and s > 0 and (whlab_epochs[0] | int) > s -%}
-            {%- set _ = out.append(i | combine({'verb': 'skip-recovered' if recovered else 'restart'})) -%}
+          {%- for i in whlab_new_items + whlab_stale_items -%}
+            {%- set s = i.starts_at | whlab_epoch -%}
+            {%- set recovered = (whlab_unit_active | bool) and ((not (whlab_restart_healthy | bool)) or (whlab_unit_started | int) >= s) -%}
+            {%- set verb = 'skip-recovered' if recovered else ('reclaim-stale' if i.reason | default('') == 'stale-pending' else 'restart') -%}
+            {%- set _ = out.append(i | combine({'verb': verb})) -%}
           {%- endfor -%}
           {%- for i in whlab_dup_items -%}
             {%- set _ = out.append(i | combine({'verb': 'skip-duplicate'})) -%}
+          {%- endfor -%}
+          {%- for i in whlab_refused -%}
+            {%- set _ = out.append(i) -%}
           {%- endfor -%}
           {{ out | to_json }}
       when: not whlab_is_dry_run | bool
@@ -253,35 +352,48 @@
       ansible.builtin.systemd_service:
         name: whlab-demo.service
         state: restarted
-      when: not whlab_is_dry_run | bool and (whlab_plan | selectattr('verb', 'equalto', 'restart') | list | length > 0)
+      register: whlab_restarted
+      when: not whlab_is_dry_run | bool and (whlab_plan | selectattr('verb', 'in', ['restart', 'reclaim-stale']) | list | length > 0)
 
-    - name: Read when the service came back
-      ansible.builtin.command:
-        argv: [systemctl, show, whlab-demo.service, --property=ActiveEnterTimestamp, --value]
-      register: whlab_active
-      changed_when: false
-      when: not whlab_is_dry_run | bool
+    - name: Read the demo unit after the work
+      ansible.builtin.systemd_service:
+        name: whlab-demo.service
+      register: whlab_after
+      when: not whlab_is_dry_run | bool and (whlab_new_items | length + whlab_stale_items | length) > 0
 
-    - name: Append one line per alert to the remediation log
+    - name: Check the demo unit is running after the restart
+      ansible.builtin.assert:
+        that: whlab_after.status.ActiveState | default('') == 'active'
+        fail_msg: >-
+          whlab-demo.service is {{ whlab_after.status.ActiveState | default('unknown') }} after the restart. The pending
+          markers stay, so the next delivery after {{ whlab_pending_stale_seconds }} s takes the work over (reclaim-stale).
+        quiet: true
+      when: whlab_restarted is defined and whlab_restarted is not skipped
+
+    - name: Append one line per authorised alert to the remediation log
+      vars:
+        # The microseconds keep two otherwise identical deliveries from collapsing into one line.
+        whlab_logged_at: "{{ now(utc=true, fmt='%Y-%m-%dT%H:%M:%S.%fZ') }}"
+        whlab_reason_suffix: "{{ ' reason=' ~ item.reason if item.reason | default('') | length > 0 else '' }}"
       ansible.builtin.lineinfile:
         path: "{{ whlab_log_path }}/remediations.log"
-        regexp: "fingerprint={{ item.fingerprint | regex_escape }} .* received={{ item.received | regex_escape }} "
         line: >-
           {{ whlab_now }} alert="{{ item.name }}" fingerprint={{ item.fingerprint }} path={{ item.path }}
           source={{ whlab_source }} received={{ item.received }} action={{ item.verb }}
-          service=whlab-demo.service active_since="{{ (whlab_active.stdout | default('n/a')) | trim }}"
+          service=whlab-demo.service active_since="{{ (whlab_after.status.ActiveEnterTimestamp | default('n/a')) | trim }}"
+          episode={{ item.episode }} job={{ whlab_job_id }} logged={{ whlab_logged_at }}{{ whlab_reason_suffix }}
         create: true
         mode: "0644"
       loop: "{{ whlab_plan }}"
       loop_control:
-        label: "{{ item.fingerprint }}"
+        label: "{{ item.fingerprint }} {{ item.verb }}"
 
     - name: Mark each remediation as done
       ansible.builtin.copy:
         dest: "{{ whlab_state_path }}/handled/{{ item.key }}.done"
         content: "{{ item | combine({'status': 'done', 'result': item.verb, 'at': whlab_now}) | to_json }}\n"
         mode: "0644"
-      loop: "{{ whlab_plan | rejectattr('verb', 'equalto', 'skip-duplicate') | list }}"
+      loop: "{{ whlab_plan | rejectattr('verb', 'in', ['skip-duplicate', 'refuse']) | list }}"
       loop_control:
         label: "{{ item.fingerprint }}"
 
@@ -289,6 +401,6 @@
       ansible.builtin.file:
         path: "{{ whlab_state_path }}/handled/{{ item.key }}.pending"
         state: absent
-      loop: "{{ whlab_plan | rejectattr('verb', 'equalto', 'skip-duplicate') | list }}"
+      loop: "{{ whlab_plan | rejectattr('verb', 'in', ['skip-duplicate', 'refuse']) | list }}"
       loop_control:
         label: "{{ item.fingerprint }}"

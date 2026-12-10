@@ -9,7 +9,7 @@
         "user": null,
         "alert_group": {
           "id": "IREJECT000002",
-          "integration_id": "CSEYEHCA3Q1QG",
+          "integration_id": "CEXAMPLEINTEG1",
           "team_id": null,
           "route_id": "RMSJ4PK2NS8TX",
           "alerts_count": 1,
@@ -63,7 +63,7 @@
           }
         },
         "integration": {
-          "id": "CSEYEHCA3Q1QG",
+          "id": "CEXAMPLEINTEG1",
           "type": "webhook",
           "name": "whlab-irm"
         }

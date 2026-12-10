@@ -8,15 +8,16 @@ The frozen design is `../PLAN.md`. Nothing here touches Azure, Grafana, Entra or
 | Path | What |
 | --- | --- |
 | `playbooks/install.yml` | Prepares the VM, unpacks the installer, runs the containerized installer (growth topology), fetches the installer CA |
-| `playbooks/configure.yml` | Config as code in three plays (tags `platform`, `controller`, `eda`) |
+| `playbooks/configure.yml` | Config as code in three plays (tags `platform`, `controller`, `eda`), only for the routes switched on in the inventory |
 | `playbooks/check-de.yml` | Proves a decision environment image can import `azure.servicebus` |
 | `playbooks/verify.yml` | Read-only: event stream counters, URLs and activation status |
-| `playbooks/remediate.yml` | The job template playbook: logs each alert and restarts `whlab-demo.service` |
+| `playbooks/remediate.yml` | The job template playbook: logs each alert and restarts `whlab-demo.service` (installed by `install.yml`, never by this playbook) |
 | `files/whlab-demo.service` | The demo systemd unit that gets restarted |
 | `rulebooks/servicebus.yml`, `eventstream.yml`, `eventstream_irm.yml` | The three rulebooks |
-| `vars/remediation-policy.yml` | What may start a job: approved remediation labels, target allowlist, allowed IRM integration ids |
+| `vars/remediation-policy.yml` | What may start a job: approved remediation labels, target allowlist, the age limit per action. The allowed IRM integration ids are not here, they come from the inventory |
+| `playbooks/lookup_plugins/`, `playbooks/filter_plugins/` | Two small plugins `remediate.yml` needs: the names of the extra variables a job was given, and RFC 3339 to epoch seconds |
 | `decision-environment/` | ansible-builder definition, only needed if the supported image lacks `azure-servicebus` |
-| `tests/events/*.json` | Sample events in the exact shape the controller job receives (`ansible_eda.event`); `reject/` holds events that must start nothing |
+| `tests/events/*.json` | Sample events in the exact shape the controller job receives (`ansible_eda.event`); `reject/` holds events that must start nothing, `refuse/` authorised alerts with no valid episode time (logged `action=refuse`), `refused-launch/` events with an extra variable outside the event contract (the job must fail) |
 | `inventory/hosts.example.yml`, `inventory/group_vars/all/` | Inventory example, non-secret defaults, and secrets read from the environment |
 | `env.example` | The `WHLAB_*` variables to export (values live in the credentials tree, never here) |
 | `justfile` | The task surface: `just --list` |
@@ -26,7 +27,7 @@ The frozen design is `../PLAN.md`. Nothing here touches Azure, Grafana, Entra or
 1. Collections. Create an Automation Hub offline token (console.redhat.com, Automation Hub, Connect to Hub) and
    export it as `ANSIBLE_GALAXY_SERVER_AUTOMATION_HUB_CERTIFIED_TOKEN`, then `just setup`.
 2. Secrets. `cp env.example env.local`, fill it in from the credentials tree, `set -a; . ./env.local; set +a`.
-3. Inventory. `cp inventory/hosts.example.yml inventory/hosts.yml`. Set the SSH key path.
+3. Inventory. `cp inventory/hosts.example.yml inventory/hosts.yml`. Set the SSH key path and switch on the routes this deployment has approved (`whlab_enable_path_a`, `_b`, `_b_queue`, `_c`, `whlab_enable_irm`, the same names as the Terraform switches; all off by default). `configure.yml` creates only the credentials, event streams and activations those routes need: A and B-queue the Service Bus listener and activation, B and C the alerting stream, its HMAC credential and activation, and IRM over B or C the IRM stream, its token and activation. The environment variables of a route that is off need not be set.
 4. Tunnels, each in its own terminal: `just tunnel-ssh` (127.0.0.1:2222) and then `just tunnel-https` (127.0.0.1:8443).
    `tunnel-ssh` uses `az network bastion tunnel`, which needs Bastion Standard with native client support (PLAN.md has it).
    `tunnel-https` is an SSH local forward over that tunnel (`ssh -N -L 8443:localhost:443 -p 2222 -i "$WHLAB_SSH_KEY_FILE" azureuser@127.0.0.1`),
@@ -81,40 +82,80 @@ after queuing the event, before any rule runs.
 - **Controller job gets the event as `ansible_eda.event`.** `run_job_template` sends it by default, so the job template
   prompts on launch for extra variables, and for nothing else: limit, inventory, credentials, branch, tags and the rest are
   fixed on the template (`limit` is `whlab-target`). `remediate.yml` reads that one shape for all three paths, so you can
-  replay any sample event from the command line. AAP cannot restrict *which* extra variables a prompt accepts, so under the
-  controller `remediate.yml` fails when the test settings (`whlab_dry_run`, `whlab_force`, `whlab_log_dir`, `whlab_state_dir`,
-  `whlab_become`) are present, accepts only the four known `whlab_source` values, and hard-codes the unit name. Anyone holding
-  the service credentials can still pass other Ansible variables (for instance `ansible_*` connection variables), so the real
-  limits are the fixed inventory, limit, credential and project revision, and the Execute-only role below.
+  replay any sample event from the command line. AAP cannot restrict *which* extra variables a prompt accepts, so the
+  playbook does: its first task fails the job with `remediate: refused extra var <name>` for any extra variable except
+  `ansible_eda`, `whlab_source` and the controller's own `awx_*` and `tower_*` variables, before any task that changes state
+  and before it connects to the target. The names come from `playbooks/lookup_plugins/whlab_extra_vars.py`, which reads
+  what the run was given with `-e` (the controller passes job extra variables that way); inventory and play variables are
+  not in that list. The allowlist is closed, so `ansible_*` connection variables, the test settings (`whlab_dry_run`,
+  `whlab_force`, `whlab_log_dir`, `whlab_state_dir`, `whlab_become`, `whlab_replay_now`) and the inventory-only variables
+  (`whlab_irm_integration_ids`, `whlab_restart_healthy_unit`) are all refused under the controller. A command-line replay may
+  set those test settings. `whlab_source` must be one of four known values, and the unit name is hard-coded.
+  What the allowlist does not do: the event itself is data from whoever holds the launch credential, and the job still runs as the
+  machine credential's user with privilege escalation on. For production that user must be limited to the approved action (a
+  target account that can do that one thing and nothing else); it is a prerequisite, not built here. The Execute-only role below
+  is an object permission on this template, not a limit on what the job does once it runs.
 - **Authorisation before a job starts.** A rule launches the template only when all of these hold, and the playbook checks the
-  same again before it acts (same lists, `vars/remediation-policy.yml`):
+  same again before it acts (same lists, `vars/remediation-policy.yml` and the inventory):
   - the remediation label (`labels.remediation`, the scheme the Grafana Alerting rules use) is in `whlab_allowed_actions`;
   - the target (`labels.target_host`) is in `whlab_allowed_targets` (and is the inventory host the job runs on);
-  - IRM only: `alert_group.integration_id` is in `whlab_irm_integration_ids` (lab value: the robk `whlab-irm` integration
-    `CSEYEHCA3Q1QG`), the event type is `alert group created`, and the label and target are read from the alert that opened
-    the group, `alert_group.last_alert.payload.commonLabels`.
+  - IRM only: `alert_group.integration_id` is in `whlab_irm_integration_ids`, the event type is `alert group created`, and the
+    label and target are read from the alert that opened the group, `alert_group.last_alert.payload.commonLabels`.
 
-  `configure.yml` passes the lists to each activation as extra vars and the rulebooks read them as `vars.*`; a missing list makes
-  the rulebook refuse to start, so a misconfigured activation fails closed. Anything else matches no rule. The Grafana rules
-  must carry both labels (`terraform/grafana/rules.tf` already does), and the IRM integration must forward the alert labels
-  in `last_alert.payload`.
+  `whlab_irm_integration_ids` is an inventory variable (empty by default, so no IRM alert group starts a job). The IRM
+  integration is created after AAP is configured, so the order is: `just configure`, create the integration, put its id in the
+  inventory, `just configure` again. `configure.yml` passes the list to each activation as extra vars (the rulebooks read
+  `vars.*`) and to the playbook as a variable of the `whlab-target` host in the controller inventory, so a launch cannot
+  override it. A missing list makes the rulebook refuse to start, so a misconfigured activation fails closed. Anything else
+  matches no rule. The Grafana rules must carry both labels (`terraform/grafana/rules.tf` already does), and the IRM
+  integration must forward the alert labels in `last_alert.payload`.
+
+  The IRM inbound link is a credential. Whoever holds it can post an alert group, and the integration filter above only shows
+  which integration forwarded the event, not who wrote the alert. For production either an independent source check or an
+  approval step before unattended execution is a prerequisite, and the link belongs in the credential and rotation tables.
+  Neither is built here.
 - **Idempotent per firing episode.** The key is target, action and episode: Grafana `startsAt`, or IRM alert group id and
   `created_at`. The same episode arriving over A, B and C restarts the unit once; the same alert firing again later restarts it
-  again. State lives under `/var/lib/whlab/handled/`, one `<key>.pending` marker written before the restart and a `<key>.done`
-  after it (JSON, with the fingerprint). A run that dies in between leaves `.pending`; the next delivery reports it and
-  re-checks the unit instead of trusting either marker. Markers older than `whlab_marker_retention_hours` (24) are deleted.
-  Before restarting, the playbook reads the unit: if it is active and was started after the alert's `startsAt`, the restart is
-  skipped and the log line says `action=skip-recovered`. This also covers a buffered Service Bus message that outlived its
-  incident. An alert whose episode is already done (or has a pending marker under `whlab_pending_grace_seconds` old, so another job
-  is on it) restarts nothing and logs `action=skip-duplicate`, so every authorised alert gets one log line. Dry runs write to `<state dir>/dry-run/`. `-e whlab_force=true` overrides the done marker. One restart per job even
-  when a notification groups several alerts. Log lines are written with `lineinfile` keyed on fingerprint and `received`, so a
-  forced re-run replaces its line and a later episode adds one. The log line format is unchanged; `action` is one of `restart`, `skip-recovered`, `skip-duplicate` (`dry-run` on a replay).
+  again. The key is not an incident id: the same incident sent as an alert and as an IRM alert group gets two keys, and two
+  different alerts with the same target, action and start instant share one. Production needs one authoritative sender per
+  action, or one incident id carried through both. State lives under `/var/lib/whlab/handled/`, one `<key>.pending` marker
+  written before the restart and a `<key>.done` after it (JSON, with the fingerprint).
+  - **Nothing changes the target before the claim.** `remediate.yml` no longer installs or starts `whlab-demo.service`:
+    `install.yml` does (tag `demo`). The playbook reads the unit, and fails the job if it is not installed, before it writes the
+    pending marker. A duplicate therefore never starts a stopped unit.
+  - **Identity and age.** An authorised alert with no episode time, one that is not a valid timestamp (including Grafana's
+    `0001-01-01T00:00:00Z`), one more than `whlab_clock_skew_seconds` (300) in the future, or one older than
+    `whlab_action_max_age_seconds` for its action (3600 s for `restart_demo_service`; no entry means refused) is not acted on.
+    It gets a log line with `action=refuse` and `reason=` (`missing-episode-id`, `missing-episode-time`, `invalid-episode-time`,
+    `episode-in-future`, `episode-too-old`). Receipt time is never used as the episode. Keep every age limit below
+    `whlab_marker_retention_hours` (24), because a deleted marker no longer stops a replay of the same body. The cost: a long-firing
+    alert whose repeat notification arrives after the limit is refused, not restarted again.
+  - **Stale work is taken over.** A pending marker younger than `whlab_pending_stale_seconds` (120) means another job is on it:
+    `skip-duplicate`, markers untouched. An older one with no done marker is a run that died, and the next delivery of that
+    episode (or a replay of it) takes it over: the marker is rewritten, the work runs, and the line says `action=reclaim-stale`.
+    If that restart fails, or the unit is not running afterwards, the job fails and the marker stays, so a later delivery can take
+    it over again. Nothing reconciles a pending marker unless another delivery of the same episode arrives; the production
+    reconciliation owner is a prerequisite and is not built here. The claim is a stat then a write, so one executor at a time is
+    the supported setup (`allow_simultaneous` is false on the template); an atomic claim is needed before running several.
+  - **Check the fault.** The restart is skipped (`action=skip-recovered`) when the unit is already running, because the fault
+    the alert reports is gone. In the lab (`whlab_restart_healthy_unit: true` in the inventory) the alerts are synthetic and
+    fire on a healthy unit, so there the unit counts as recovered only if it started at or after the alert began (whole seconds,
+    `>=`). A start time that does not parse fails the job instead of being ignored. After a restart the playbook reads the unit
+    again and fails if it is not active.
+  - **Every outcome is its own line.** The remediation log is appended to and a line is never replaced: two deliveries of the
+    same alert give two lines (the `logged=` microseconds keep identical lines apart). Each authorised alert in a notification
+    gets exactly one line, with the original fields first (`... action=<x> service=... active_since="..."`) and then
+    `episode=`, `job=` (the controller job id, `replay` on a command line), `logged=` and, for `refuse`, `reclaim-stale` and a dry-run
+    takeover, `reason=`. The alert name has line breaks and quotes removed before it is written.
+  - Actions: `restart`, `reclaim-stale`, `skip-recovered`, `skip-duplicate`, `refuse` (`dry-run` on a command-line replay).
+    Markers older than `whlab_marker_retention_hours` (24) are deleted. Dry runs write to `<state dir>/dry-run/`. `-e whlab_force=true`
+    overrides a done marker, on a replay only. One restart per job even when a notification groups several alerts.
 - **IRM alert group fingerprint is `irm-<alert_group.id>`.** IRM has no Grafana fingerprint.
 - **Service user `whlab-svc` has the JobTemplate Execute role on `whlab-remediate`, and nothing else** (that role includes
   view). It is not an organisation admin, and `configure.yml` removes the Organization Admin assignment earlier runs gave it.
   Username/password go in the EDA AAP credential; a token would need a non-idempotent create on every run. The activation
   containers reach the gateway as `https://aap.whlab.internal` (podman copies the VM's `/etc/hosts` into containers).
-- **Both projects are pinned.** `whlab_project_revision` (a tag or commit, default `v1.0.0`) is the branch of the Controller
+- **Both projects are pinned.** `whlab_project_revision` (a tag or commit, default `v1.0.1`) is the branch of the Controller
   project and of the EDA project; `configure.yml` refuses `main`, `master` or `HEAD`. The Controller project does not update on
   launch and does not allow a branch override. To ship a change: push, tag, change the variable, run
   `just configure --tags controller,eda`.
@@ -125,16 +166,16 @@ after queuing the event, before any rule runs.
   was false, so a new password was never applied) and the EDA credential is rewritten on every run. Activations read their
   credentials when they start, so restart the three activations afterwards (EDA, Rulebook Activations, Restart), or the old
   password stays in use until they next restart.
-- **TLS from the activation to the controller (H5).** The EDA credential type "Red Hat Ansible Automation Platform" has a
-  single `verify_ssl` boolean and no field for a CA (checked in `create_initial_data.py` of ansible/eda-server and in
-  `consumers.py`, which turns it into `yes` or `no` for `ansible-rulebook --controller-ssl-verify`). `yes` verifies against the
-  trust store inside the decision environment container, and the supported image does not contain the installer CA
-  (`artifacts/aap-ca.crt`). So `eda_aap_verify_ssl` stays `false` until the CA reaches that trust store, and I have not
-  tested either route: build a decision environment that adds the CA (`update-ca-trust`) and then set it to `true`, or, on
-  the containerized installer, give the EDA workers a mount and environment for activation containers (EDA settings
-  `PODMAN_MOUNTS` and `PODMAN_ENV_VARS`, which I found in the eda-server source but not in Red Hat's 2.6 documentation). The
-  gateway certificate must also name `aap.whlab.internal`. The verification is a one-line flip once the trust is in place; test it
-  by watching a job launch after the activations restart.
+- **TLS from the activation to the controller.** The EDA credential type "Red Hat Ansible Automation Platform" has a single
+  `verify_ssl` boolean and no field for a CA (checked in `create_initial_data.py` of ansible/eda-server and in `consumers.py`,
+  which turns it into `yes` or `no` for `ansible-rulebook --controller-ssl-verify`). `eda_aap_verify_ssl` is now `true`. The
+  trust comes from the installer: its EDA role bind-mounts the installer's CA trust bundle (`~/aap/tls/extracted`, which holds the
+  installer CA that `install.yml` also fetches to `artifacts/aap-ca.crt`) into every activation container as
+  `/etc/pki/ca-trust/extracted` (`eda_podman_mounts` in the `ansible.containerized_installer` collection). To trust another CA,
+  set `aap_custom_ca_cert` (a PEM path on the VM) before the install; it becomes the installer variable `custom_ca_cert`. The
+  gateway certificate must name `aap_fqdn`. This is read from the installer source and not yet shown on a live job: after
+  `configure.yml` and an activation restart, check that a job still launches, and flip `eda_aap_verify_ssl` to `false` only as
+  a lab fallback if it does not. For production, trust of the gateway CA is a prerequisite for the launch credential.
 - **API access through the SSH-forwarded HTTPS tunnel, certificate validation off.** The installer CA does not name 127.0.0.1.
   Lab compromise; it stays inside the SSH tunnel.
 - **Credentials as environment variables.** Passed to modules through `environment:` (both `CONTROLLER_*` and `AAP_*`
@@ -156,14 +197,14 @@ after queuing the event, before any rule runs.
 | `yamllint .` | pass |
 | Rulebook negative test (typo `ruless:`) | ansible-lint rejects it, so the rulebook check is live |
 | `ansible-rulebook` 1.x on JDK 17 with the real rulebooks, source swapped for `eda.builtin.generic`, `run_job_template` swapped for `print_event` | Service Bus: 3 events in, firing and resolved matched, non-JSON suppressed. Alerting stream: firing and resolved matched, foreign payload suppressed. IRM: new and resolved matched, Grafana payload suppressed |
-| `just test`: every sample event through `remediate.yml` (dry run, temp dirs), then assertions | Three log lines: the firing alert (two episodes with the same fingerprint, one line each) and the IRM alert group. The same episode via Service Bus is logged as `skip-duplicate`. Resolved is ignored. All six `tests/events/reject/` events (wrong integration, missing label, unknown target, unapproved action) start nothing. Dry-run state stays under `state/dry-run/`. The recipe fails on any deviation |
-| Same replay against the previous `remediate.yml` (git 1d04bfa0) | It accepts four of the six reject events (unknown target, all three IRM ones), so the new check fails for the right reason |
+| `just test` (10 Dec 2026): syntax-check of all five playbooks, then every sample event through `remediate.yml` (dry run, pinned clock, temp dirs) | Three handled lines (two episodes of one alert, one IRM alert group); the same episode over Service Bus is `skip-duplicate`, and a repeated delivery appends a second line instead of replacing the first; resolved is ignored; all six `reject/` events start nothing; the three `refuse/` events (no `startsAt`, Go zero time, no IRM `created_at`) each log one `action=refuse` and leave no marker; an episode two hours old is refused with `reason=episode-too-old`; a stale pending marker is taken over (`reason=stale-pending`) and a fresh one gives `skip-duplicate`; the two `refused-launch/` events fail the job with `remediate: refused extra var ansible_user` and `... whlab_dry_run` (the second under controller mode) and write no log. The recipe fails on any deviation |
+| The extra-variable check disabled on a scratch copy, then the `refused-launch/extra-var.json` replay | The job succeeds (exit 0), so the test fails for the right reason when the check is missing |
 | `ansible-rulebook` 1.x on JDK 17 with the real, current rulebooks (source swapped for `eda.builtin.generic`, `run_job_template` swapped for `debug`), `--vars vars/remediation-policy.yml`, every sample event | Event stream: 2 launches (both episodes), resolved logged, 3 rejects ignored. IRM stream: 1 launch, 3 rejects ignored. Service Bus: 4 launches (3 alerting, 1 IRM), resolved logged, 6 rejects ignored. The previous rulebooks launched on 3 of 3 and 4 of 4 of the reject events they could see |
-| `remediate.yml` plan step with a faked unit state | Unit started after an alert's `startsAt` gives `skip-recovered`; started before gives `restart`; an unparsable start time gives `restart` |
-| Simulated crash (done marker renamed to pending), replay | Reported as unfinished, completed, one log line, `.done` marker restored |
+| Live branch of `remediate.yml` (not dry run) on a scratch copy with `systemd_service` and `date -d` replaced by stubs, seven unit states | Healthy unit, production setting: `skip-recovered`. Healthy unit, lab setting, started before the alert: `restart`, done marker, pending removed; the same event again: `skip-duplicate`. Failed unit, production: `restart`. Unit not installed: job fails before any marker. Restart that leaves the unit failed: job fails, pending marker stays. Stale pending marker: `reclaim-stale`. Unit started after the alert, lab setting: `skip-recovered`. IRM alert group with the id from the inventory variable: `restart` |
+| `ansible-lint` (production profile) and `yamllint .` after this change | Pass, 0 failures, 0 warnings |
 | `ansible-builder create` on the decision environment | pass, Containerfile generated |
 
-Not proven, because it needs real systems: the new pieces of `configure.yml` (the JobTemplate Execute assignment, removing Organization Admin,
+Not proven, because it needs real systems: that the controller passes job extra variables with `-e` so the allowlist sees them and does not refuse a variable the controller adds itself beyond `awx_*` and `tower_*` (check the first job after deploying, the message names the variable; then add it to the allowed list in `remediate.yml`); that activation containers verify the gateway certificate with `eda_aap_verify_ssl: true`; the resolved-event `debug` messages in the three rulebooks (the `ansible-rulebook` rows above were run against the earlier `print_event` rulebooks and have not been repeated); the route switches in `configure.yml` against a live AAP (only syntax-checked and the paths expression evaluated); the new pieces of `configure.yml` (the JobTemplate Execute assignment, removing Organization Admin,
 the prompt-on-launch flags, the pinned project and image) and whether `vars.*` reaches the rulebook from the EDA activation extra vars; the live branch of
 `remediate.yml` (systemd state, `date -d` on RHEL, the pending and done markers on the VM); that Execute alone lets the rulebook find and launch the
 template; and the install itself, every module call in `configure.yml` against a live AAP, the
