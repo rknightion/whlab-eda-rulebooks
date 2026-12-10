@@ -10,8 +10,8 @@
 #      "remediate: refused extra var <name>" before any other task. Under the controller the test settings are refused too.
 #   2. Read the event and keep only what is authorised: approved remediation label, target in the allowlist and,
 #      for IRM, an allowed integration (the lists in vars/remediation-policy.yml and the inventory variable
-#      whlab_irm_integration_ids). An authorised alert without a valid episode time, or older than the age limit of
-#      its action (whlab_action_max_age_seconds), is refused and logged. Anything else yields no work.
+#      whlab_irm_integration_ids). An authorised alert without a valid episode time, whose action has no valid age limit (missing, not a number,
+#      zero or negative in whlab_action_max_age_seconds), or older than that limit, is refused and logged. Anything else yields no work.
 #   3. Look up the markers, then read the demo unit (installed by install.yml, never here), then claim the episode.
 #   4. Restart, check the unit is running, log, mark done.
 #
@@ -30,7 +30,9 @@
 #   skip-recovered   the fault is already gone: the unit is running and, when whlab_restart_healthy_unit is true
 #                    (lab only), was also started at or after the alert began; no restart
 #   skip-duplicate   the same target, action and episode is already done, or is being done by another job; markers untouched
-#   refuse           authorised alert with no valid episode time, or outside the age limit; reason= says which
+#   refuse           authorised alert with no valid episode time, whose action has no valid age limit (missing, not a
+#                    number, zero or negative: reason=no-valid-age-limit, checked before any age comparison), or outside
+#                    the age limit; reason= says which
 # (action=dry-run on a command-line replay). Parallel alerts from one episode log one restart and the rest as
 # skip-duplicate, and never vanish silently.
 - name: Remediate a Grafana alert by restarting the demo service
@@ -135,7 +137,7 @@
               {%- set ep = g.created_at | default('') | string -%}
               {%- set s = ep | whlab_epoch -%}
               {%- set age = (whlab_now_epoch | int) - s -%}
-              {%- set maxage = (whlab_action_max_age_seconds | default({}))[lab.remediation] | default(0) | int -%}
+              {%- set maxage = (whlab_action_max_age_seconds | default({}))[lab.remediation] | default(0, true) | int(0) -%}
               {%- set reason = '' -%}
               {%- if gid == '' -%}
                 {%- set reason = 'missing-episode-id' -%}
@@ -143,6 +145,8 @@
                 {%- set reason = 'missing-episode-time' -%}
               {%- elif s == 0 -%}
                 {%- set reason = 'invalid-episode-time' -%}
+              {%- elif maxage <= 0 -%}
+                {%- set reason = 'no-valid-age-limit' -%}
               {%- elif age < 0 - (whlab_clock_skew_seconds | int) -%}
                 {%- set reason = 'episode-in-future' -%}
               {%- elif age > maxage -%}
@@ -171,12 +175,14 @@
                 {%- set ep = a.startsAt | default('') | string -%}
                 {%- set s = ep | whlab_epoch -%}
                 {%- set age = (whlab_now_epoch | int) - s -%}
-                {%- set maxage = (whlab_action_max_age_seconds | default({}))[a.labels.remediation] | default(0) | int -%}
+                {%- set maxage = (whlab_action_max_age_seconds | default({}))[a.labels.remediation] | default(0, true) | int(0) -%}
                 {%- set reason = '' -%}
                 {%- if ep in ['', 'None'] -%}
                   {%- set reason = 'missing-episode-time' -%}
                 {%- elif s == 0 -%}
                   {%- set reason = 'invalid-episode-time' -%}
+                {%- elif maxage <= 0 -%}
+                  {%- set reason = 'no-valid-age-limit' -%}
                 {%- elif age < 0 - (whlab_clock_skew_seconds | int) -%}
                   {%- set reason = 'episode-in-future' -%}
                 {%- elif age > maxage -%}
