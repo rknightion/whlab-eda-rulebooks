@@ -58,24 +58,38 @@
     whlab_now_epoch: "{{ whlab_now | whlab_epoch }}"
     whlab_marker_now_epoch: "{{ now(utc=true).timestamp() | int }}"
   tasks:
+    # Launch extra variables beat every task, play, vars_files and inventory variable, so this check must not read one: the
+    # loop below uses only the lookup (the names this run was given with -e), literals and awx_job_id / tower_job_id
+    # definedness, with no variable a caller could set to switch it off. Do not move any part of it into a vars: block.
+    # Every name not listed is refused, which also covers the play and inventory variables that decide what the job does
+    # (whlab_is_dry_run, whlab_irm_ids, whlab_restart_healthy, whlab_state_path, whlab_log_path, whlab_under_controller, the
+    # allowlists in vars/remediation-policy.yml): a launch cannot override them because naming one fails the job here.
+    # The controller adds awx_job_id or tower_job_id to every job and overrides a launch value of the same name, so a
+    # launch cannot fake "not under the controller"; a command-line caller who sets awx_job_id only gets the stricter mode.
+    # Names the controller injects, from awx/main/models/unified_jobs.py and jobs.py (awx_meta_vars, AWX 24.6.1, the
+    # upstream of AAP 2.6), written once per prefix in JOB_VARIABLE_PREFIXES (awx, tower): job_id, job_launch_type,
+    # workflow_job_id, workflow_job_name, workflow_job_launch_type, parent_job_schedule_id, parent_job_schedule_name,
+    # schedule_id, schedule_name, user_id, user_name, user_email, user_first_name, user_last_name, inventory_id,
+    # inventory_name, project_revision, project_scm_branch, job_scm_branch, job_template_id, job_template_name,
+    # execution_node. None of them is read for a decision here. A name the controller adds later is refused, which fails
+    # closed and is fixed by adding it to this list.
+    # The job fails on the first refused name, in sorted order.
     - name: Refuse extra variables outside the event contract
       ansible.builtin.fail:
-        msg: "remediate: refused extra var {{ whlab_refused_extra | join('; remediate: refused extra var ') }}"
-      vars:
-        whlab_contract_extra_vars: [ansible_eda, whlab_source]
-        whlab_replay_extra_vars:
-          - whlab_dry_run
-          - whlab_force
-          - whlab_log_dir
-          - whlab_state_dir
-          - whlab_become
-          - whlab_replay_now
-          - whlab_irm_integration_ids
-          - whlab_restart_healthy_unit
-        whlab_allowed_extra_vars: "{{ whlab_contract_extra_vars + ([] if whlab_under_controller | bool else whlab_replay_extra_vars) }}"
-        # The controller adds its own awx_* and tower_* variables to every job.
-        whlab_refused_extra: "{{ query('whlab_extra_vars') | difference(whlab_allowed_extra_vars) | reject('match', '^(awx|tower)_') | list }}"
-      when: whlab_refused_extra | length > 0
+        msg: "remediate: refused extra var {{ item }}"
+      loop: >-
+        {{ query('whlab_extra_vars')
+           | difference(
+               ['ansible_eda', 'whlab_source']
+               + ([] if (awx_job_id is defined or tower_job_id is defined) else
+                  ['whlab_dry_run', 'whlab_force', 'whlab_log_dir', 'whlab_state_dir', 'whlab_become', 'whlab_replay_now',
+                   'whlab_irm_integration_ids', 'whlab_restart_healthy_unit'])
+               + (['awx', 'tower'] | product(
+                    ['job_id', 'job_launch_type', 'workflow_job_id', 'workflow_job_name', 'workflow_job_launch_type',
+                     'parent_job_schedule_id', 'parent_job_schedule_name', 'schedule_id', 'schedule_name', 'user_id',
+                     'user_name', 'user_email', 'user_first_name', 'user_last_name', 'inventory_id', 'inventory_name',
+                     'project_revision', 'project_scm_branch', 'job_scm_branch', 'job_template_id', 'job_template_name',
+                     'execution_node']) | map('join', '_') | list)) }}
 
     - name: Check the job came from the controller with a known source
       ansible.builtin.assert:
