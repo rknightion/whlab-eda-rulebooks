@@ -123,6 +123,9 @@
         allow_override: false
         credential: "{{ 'whlab-scm' if scm_token | length > 0 else omit }}"
         wait: true
+        # Sync on every run, not only when scm_branch changes: a tag that was missing at the last sync (or was moved)
+        # otherwise leaves the project failed and every launch returns 400 until someone syncs it by hand.
+        update_project: true
 
     - name: Create the job template that EDA launches
       register: whlab_template
