@@ -1,9 +1,74 @@
-# whlab Ansible lane: AAP 2.6 install, config as code, rulebooks, remediation
+# whlab-eda-rulebooks - Grafana Alerting and IRM webhooks to Event-Driven Ansible
 
-Everything on the on-prem side of the webhook reference lab. It installs Red Hat Ansible Automation
-Platform (AAP) 2.6 on the single RHEL 9 VM `vm-whlab-aap`, configures Event-Driven Ansible (EDA) so
-Grafana alerting and IRM webhooks can reach it three ways, and ships the playbook that acts on them.
-The frozen design is `../PLAN.md`. Nothing here touches Azure, Grafana, Entra or Red Hat accounts.
+![Latest tag](https://img.shields.io/github/v/tag/rknightion/whlab-eda-rulebooks?label=tag&color=003f40)
+![Red Hat AAP 2.6](https://img.shields.io/badge/Red_Hat_AAP-2.6-003f40)
+![Event-Driven Ansible](https://img.shields.io/badge/Event--Driven_Ansible-ansible.eda-003f40)
+![Grafana Alerting and IRM](https://img.shields.io/badge/Grafana-Alerting_%26_IRM-003f40)
+
+Reference lab for connecting **Grafana Alerting** and **Grafana IRM** webhooks to **Event-Driven Ansible (EDA)** on **Red Hat Ansible Automation Platform (AAP) 2.6** (RHEL 9). It installs containerised AAP 2.6, applies platform, controller and EDA configuration as code across three delivery paths (Azure Service Bus queue pull, HMAC-verified alerting event stream and token-verified IRM event stream), and runs a policy-gated, episode-idempotent remediation playbook.
+
+**Scope and non-goals:** This repository covers the on-prem AAP and EDA side only. It does not provision Azure, Grafana, Entra or Red Hat accounts, and it is reference lab material rather than a production-hardened product (see [Decisions](#decisions) and [Checks run, and what they do not prove](#checks-run-and-what-they-do-not-prove) for production prerequisites).
+
+## Architecture
+
+```mermaid
+flowchart LR
+    GA["Grafana Alerting"]
+    IRM["Grafana IRM"]
+
+    SB["Azure Service Bus queue (Path A / B-queue)"]
+    ESA["EDA Event Stream: HMAC-SHA256 (Path B / C)"]
+    ESI["EDA Event Stream: Bearer token (IRM)"]
+
+    RB1["rulebooks/servicebus.yml"]
+    RB2["rulebooks/eventstream.yml"]
+    RB3["rulebooks/eventstream_irm.yml"]
+
+    POL["Policy allowlist (vars/remediation-policy.yml)"]
+    CTL["AAP Controller job template (whlab-remediate)"]
+    REM["playbooks/remediate.yml (extra-var guard, unsafe data, episode markers)"]
+    TGT["whlab-target (whlab-demo.service)"]
+
+    GA --> SB
+    IRM --> SB
+    GA --> ESA
+    IRM --> ESI
+
+    SB --> RB1
+    ESA --> RB2
+    ESI --> RB3
+
+    RB1 --> POL
+    RB2 --> POL
+    RB3 --> POL
+    POL --> CTL
+    CTL --> REM
+    REM --> TGT
+```
+
+### Key safeguards
+
+- **Dual-stage authorisation:** Approved remediation labels (`labels.remediation`), targets (`labels.target_host`) and IRM integration IDs are checked in the EDA rulebook and re-checked in `playbooks/remediate.yml` before touching the host.
+- **Closed extra-variable contract:** `playbooks/lookup_plugins/whlab_extra_vars.py` rejects any unexpected `-e` launch variable before any state change or target connection.
+- **Untrusted event data as unsafe text:** `playbooks/lookup_plugins/whlab_event.py` marks every string from the incoming webhook unsafe so Jinja expressions in alert titles, annotations or timestamps cannot execute.
+- **Episode-based idempotency:** Pending and done markers keyed on target, action and episode timestamp (`startsAt` / `created_at`) prevent duplicate restarts across multi-path delivery, enforce age limits and recover stale runs.
+- **Pinned supply chain and least privilege:** Both AAP projects are pinned to a Git tag or commit, the decision environment is pinned by tag or `sha256:` digest, and the EDA service user (`whlab-svc`) holds only the JobTemplate Execute role on `whlab-remediate`.
+
+## Quick start (offline validation and event replay)
+
+You can syntax-check every playbook and replay the full sample event suite (valid firing/resolved events, unauthorised rejects, invalid/expired episode refusals, extra-var injection blocks and Jinja template injection tests) locally without an AAP VM or Red Hat subscription:
+
+```bash
+# Syntax-check all five playbooks and run the dry-run event replay suite
+just test
+
+# Run the full local toolchain gate (yamllint, ansible-lint, just test, decision environment check)
+just check
+```
+
+To inspect every available task, run `just --list`.
+
+## Repository layout
 
 | Path | What |
 | --- | --- |
@@ -15,32 +80,32 @@ The frozen design is `../PLAN.md`. Nothing here touches Azure, Grafana, Entra or
 | `files/whlab-demo.service` | The demo systemd unit that gets restarted |
 | `rulebooks/servicebus.yml`, `eventstream.yml`, `eventstream_irm.yml` | The three rulebooks |
 | `vars/remediation-policy.yml` | What may start a job: approved remediation labels, target allowlist, the age limit per action. The allowed IRM integration ids are not here, they come from the inventory |
-| `playbooks/lookup_plugins/`, `playbooks/filter_plugins/` | Two small plugins `remediate.yml` needs: the names of the extra variables a job was given, and RFC 3339 to epoch seconds |
+| `playbooks/lookup_plugins/`, `playbooks/filter_plugins/` | Lookup and filter plugins `remediate.yml` needs: the names of the extra variables a job was given, unsafe event extraction, and RFC 3339 to epoch seconds |
 | `decision-environment/` | ansible-builder definition, only needed if the supported image lacks `azure-servicebus` |
-| `tests/events/*.json` | Sample events in the exact shape the controller job receives (`ansible_eda.event`); `reject/` holds events that must start nothing, `refuse/` authorised alerts with no valid episode time (logged `action=refuse`), `refused-launch/` events with an extra variable outside the event contract (the job must fail) |
+| `tests/events/*.json` | Sample events in the exact shape the controller job receives (`ansible_eda.event`); `reject/` holds events that must start nothing, `refuse/` authorised alerts with no valid episode time (logged `action=refuse`), `refused-launch/` events with an extra variable outside the event contract (the job must fail), and `inject/` Jinja template injection payloads |
 | `inventory/hosts.example.yml`, `inventory/group_vars/all/` | Inventory example, non-secret defaults, and secrets read from the environment |
-| `env.example` | The `WHLAB_*` variables to export (values live in the credentials tree, never here) |
+| `env.example` | The `WHLAB_*` variables to export (keep real secrets in a gitignored `env.local`, never committed) |
 | `justfile` | The task surface: `just --list` |
 
-## How to run
+## Full lab deployment
 
 1. Collections. Create an Automation Hub offline token (console.redhat.com, Automation Hub, Connect to Hub) and
    export it as `ANSIBLE_GALAXY_SERVER_AUTOMATION_HUB_CERTIFIED_TOKEN`, then `just setup`.
-2. Secrets. `cp env.example env.local`, fill it in from the credentials tree, `set -a; . ./env.local; set +a`.
-3. Inventory. `cp inventory/hosts.example.yml inventory/hosts.yml`. Set the SSH key path and switch on the routes this deployment has approved (`whlab_enable_path_a`, `_b`, `_b_queue`, `_c`, `whlab_enable_irm`, the same names as the Terraform switches; all off by default). `configure.yml` creates only the credentials, event streams and activations those routes need: A and B-queue the Service Bus listener and activation, B and C the alerting stream, its HMAC credential and activation, and IRM over B or C the IRM stream, its token and activation. The environment variables of a route that is off need not be set.
+2. Secrets. `cp env.example env.local`, fill it in with your lab credentials, `set -a; . ./env.local; set +a`.
+3. Inventory. `cp inventory/hosts.example.yml inventory/hosts.yml`. Set the SSH key path and switch on the routes this deployment has approved (`whlab_enable_path_a`, `_b`, `_b_queue`, `_c`, `whlab_enable_irm`; all off by default). `configure.yml` creates only the credentials, event streams and activations those routes need: A and B-queue the Service Bus listener and activation, B and C the alerting stream, its HMAC credential and activation, and IRM over B or C the IRM stream, its token and activation. The environment variables of a route that is off need not be set.
 4. Tunnels, each in its own terminal: `just tunnel-ssh` (127.0.0.1:2222) and then `just tunnel-https` (127.0.0.1:8443).
-   `tunnel-ssh` uses `az network bastion tunnel`, which needs Bastion Standard with native client support (PLAN.md has it).
+   `tunnel-ssh` uses `az network bastion tunnel`, which needs Azure Bastion Standard with native client support.
    `tunnel-https` is an SSH local forward over that tunnel (`ssh -N -L 8443:localhost:443 -p 2222 -i "$WHLAB_SSH_KEY_FILE" azureuser@127.0.0.1`),
    because the native Bastion tunnel to port 443 stalls the TLS handshake.
 5. `just install`. Expect 30 to 60 minutes. Then entitle AAP (see "By hand").
 6. `just check-de`. If it fails, build `decision-environment/` (instructions in its `execution-environment.yml`),
    push it, and set `eda_de_image`.
-7. Put the contents of this `ansible/` directory at the root of a Git repository the VM can clone, and set
-   `WHLAB_PROJECT_URL`. AAP projects need Git, so this step is unavoidable. Tag the commit and set
-   `whlab_project_revision` to that tag (both AAP projects are pinned to it, see "Decisions").
+7. Host this repository at a Git URL the VM can clone, and set `WHLAB_PROJECT_URL`. AAP projects need Git, so this
+   step is unavoidable. Tag the commit and set `whlab_project_revision` to that tag (both AAP projects are pinned to it,
+   see "Decisions").
 8. Set `eda_de_pin` to the decision environment version tag or digest (see "Decisions"), then `just configure`, then `just verify`.
 
-Outputs for the other lanes land in `artifacts/` (gitignored): `event-stream-paths.json` (the `es-alerting-path` and
+Outputs for upstream gateways land in `artifacts/` (gitignored): `event-stream-paths.json` (the `es-alerting-path` and
 `es-irm-path` values for APIM and Application Gateway) and `aap-ca.crt` (the trusted root for the Application Gateway
 backend pool).
 
@@ -77,7 +142,7 @@ after queuing the event, before any rule runs.
   and shows events but never forwards them to the activation. It is the first thing to check if nothing fires.
 - **HMAC credential: sha256, hex, header `x-grafana-alerting-signature`, no prefix.** Matches Grafana's documented scheme
   (hex HMAC-SHA256 of the raw body when no timestamp header is set). AAP's HMAC check signs the body only, so Grafana must not
-  set a timestamp header (PLAN.md already says this).
+  set a timestamp header.
 - **IRM uses a Token event stream on `Authorization`.** AAP strips a leading `Bearer ` before comparing, so either form works.
 - **Controller job gets the event as `ansible_eda.event`.** `run_job_template` sends it by default, so the job template
   prompts on launch for extra variables, and for nothing else: limit, inventory, credentials, branch, tags and the rest are
@@ -109,7 +174,7 @@ after queuing the event, before any rule runs.
   inventory, `just configure` again. `configure.yml` passes the list to each activation as extra vars (the rulebooks read
   `vars.*`) and to the playbook as a variable of the `whlab-target` host in the controller inventory, so a launch cannot
   override it. A missing list makes the rulebook refuse to start, so a misconfigured activation fails closed. Anything else
-  matches no rule. The Grafana rules must carry both labels (`terraform/grafana/rules.tf` already does), and the IRM
+  matches no rule. The Grafana alerting rules must carry both labels (`remediation` and `target_host`), and the IRM
   integration must forward the alert labels in `last_alert.payload`.
 
   The IRM inbound link is a credential. Whoever holds it can post an alert group, and the integration filter above only shows
@@ -193,11 +258,10 @@ after queuing the event, before any rule runs.
   Red Hat's example inventory. D4s_v5 matches the tested minimum (4 vCPU, 16 GB) and nothing more.
 - **Rulebook source for event streams is a placeholder `ansible.eda.webhook`.** AAP replaces it with `pg_listener` through
   the activation's event stream mapping (`source_name`), and the placeholder keeps the rulebook runnable locally.
-- **Condition on `commonLabels.remediation` and `commonLabels.target_host`, as PLAN.md says.** `commonLabels` holds a label only when every
+- **Condition on `commonLabels.remediation` and `commonLabels.target_host`.** `commonLabels` holds a label only when every
   alert in the notification carries it with the same value, so each notification group needs one shared value for each of `target_host` and
   `remediation`. Presence on every alert is not enough: two series from one rule can carry different `target_host` values and the target
-  then drops out of the grouped notification, so no job starts. The lab groups by both labels. See section 6.7 of the guide for per-series
-  labels and host selection. A shared notification policy that merges rules would need the condition changed to look at `alerts`.
+  then drops out of the grouped notification, so no job starts. The lab groups by both labels. A shared notification policy that merges rules would need the condition changed to look at `alerts`.
 
 ## Checks run, and what they do not prove
 
@@ -230,7 +294,7 @@ source instead; AAP replaces that source anyway.
 
 - Download the containerized installer tarball (Customer Portal) and a subscription manifest, or entitle in the UI at first sign-in.
 - Create the registry service account at access.redhat.com (Registry Service Accounts). Its token is `rh_registry_password`.
-- Create the private Git repository for the project, push this directory to its root, create a read-only token.
+- Mirror this repository to a private Git repository if the AAP VM needs authenticated access, and create a read-only token.
 - If `check-de.yml` fails: build and push the custom decision environment.
 - Feed `artifacts/event-stream-paths.json` into the APIM named values and Application Gateway path rule, and `artifacts/aap-ca.crt` into
   the Application Gateway trusted root.
@@ -239,9 +303,9 @@ source instead; AAP replaces that source anyway.
 
 - Which RHEL image does Terraform use, pay-as-you-go or BYOS? Pay-as-you-go needs no `rhsm_*`; BYOS does. AAP's tested floor is RHEL 9.6.
 - Where does the Git project live? It must be reachable from the VM through the NAT gateway.
-- The Service Bus plugin has no WebSocket option, so it needs outbound AMQP on 5671. The customer's SSL-inspecting proxy will not
-  pass that; the lab proves the pattern, the customer path needs either an open 5671 or a small custom source over AMQP-over-WebSockets.
+- The Service Bus plugin has no WebSocket option, so it needs outbound AMQP on 5671. An SSL-inspecting corporate proxy will not
+  pass that; the lab proves the pattern, while a proxied environment needs either an open 5671 or a small custom source over AMQP-over-WebSockets.
 - AAP 2.7 (third-party migration guide, not checked against Red Hat) moves the source to `azure.azcollection.azure_service_bus`.
 - IRM body shape: the rulebooks and `remediate.yml` expect `event.type`, `alert_group.id`, `.state`, `.title`, `.created_at`, `.integration_id` and
-  `alert_group.last_alert.payload.commonLabels` (`remediation`, `target_host`). The whole-payload forward in `terraform/grafana/irm.tf` carries all of them.
+  `alert_group.last_alert.payload.commonLabels` (`remediation`, `target_host`). Grafana IRM whole-payload forwarding carries all of them.
 - Disk: Red Hat tests 3000 IOPS. A 128 GB Premium SSD (P10) is 500 baseline with burst, fine for a lab, tight during install.
